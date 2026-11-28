@@ -1,0 +1,150 @@
+"""Cross-platform configuration and filesystem helpers for Windows and macOS."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+from pathlib import Path
+from typing import Any
+
+APP_NAME = "DriveFlow"
+APP_VERSION = "2.3.0"
+
+SPEED_WORKERS = {
+    "auto": 6,
+    "standard": 3,
+    "fast": 6,
+    "max": 12,
+    "custom": 6,
+}
+
+# Google Workspace MIME types -> (export MIME, file extension)
+GOOGLE_EXPORT_FORMATS = {
+    "application/vnd.google-apps.document": (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".docx",
+    ),
+    "application/vnd.google-apps.spreadsheet": (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xlsx",
+    ),
+    "application/vnd.google-apps.presentation": (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".pptx",
+    ),
+    "application/vnd.google-apps.drawing": (
+        "image/png",
+        ".png",
+    ),
+    "application/vnd.google-apps.script": (
+        "application/vnd.google-apps.script+json",
+        ".json",
+    ),
+}
+
+FOLDER_MIME = "application/vnd.google-apps.folder"
+SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+
+_WINDOWS_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def get_config_dir() -> Path:
+    """Return the platform-appropriate configuration directory."""
+    system = platform.system()
+    if system == "Windows":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        path = Path(base) / "DriveDownloader"
+    elif system == "Darwin":
+        path = Path.home() / "Library" / "Application Support" / "DriveDownloader"
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        path = Path(base) / "DriveDownloader"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_default_download_dir() -> str:
+    """Return the user's Downloads directory."""
+    downloads = Path.home() / "Downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
+    return str(downloads)
+
+
+def sanitize_filename(name: str, fallback: str = "untitled") -> str:
+    """Sanitize a file or folder name safely for both Windows and macOS."""
+    if not name:
+        return fallback
+    # Replace control chars and Windows/macOS illegal characters
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+    # Windows does not allow trailing dots or spaces
+    cleaned = cleaned.strip(" .")
+    if not cleaned:
+        cleaned = fallback
+    stem, dot, ext = cleaned.partition(".")
+    if stem.upper() in _WINDOWS_RESERVED:
+        cleaned = f"_{stem}{dot}{ext}"
+    # Keep segment length reasonable (< 200 chars)
+    if len(cleaned) > 200:
+        if "." in cleaned:
+            base, ext = os.path.splitext(cleaned)
+            cleaned = base[: 200 - len(ext)] + ext
+        else:
+            cleaned = cleaned[:200]
+    return cleaned
+
+
+def load_settings() -> dict[str, Any]:
+    """Load persisted settings from disk."""
+    cfg_file = get_config_dir() / "settings.json"
+    default_dir = get_default_download_dir()
+    defaults: dict[str, Any] = {
+        "download_dir": default_dir,
+        "recent_dirs": [default_dir],
+        "speed_mode": "auto",
+        "custom_workers": 6,
+        "upload_workers": 4,
+        "upload_conflict_mode": "skip_same",  # "skip_same" | "overwrite" | "keep_both"
+        "api_key": "",
+        "duplicate_mode": "rename",  # "rename" | "smart_sync" | "skip" | "overwrite"
+        "export_google_docs": True,
+        "verify_md5": True,
+        "max_speed_mbps": 0,  # 0 = unlimited
+        "reserve_bandwidth_pct": 20,  # % reserved for other apps in auto mode
+        "clipboard_watch": True,
+        "notify_on_done": True,
+        "minimize_to_tray": True,
+        "auto_shutdown_mode": "off",  # "off" | "sleep" | "shutdown"
+        "window_width": 1160,
+        "window_height": 800,
+        "window_x": None,
+        "window_y": None,
+        "active_tab": "download",  # "download" | "explorer"
+        "exp_view_mode": "md",
+        "exp_sort_by": "name",
+        "exp_sort_dir": "asc",
+        "logs_expanded": False,
+    }
+    if cfg_file.exists():
+        try:
+            with cfg_file.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                defaults.update(data)
+        except Exception:
+            pass
+    if not isinstance(defaults.get("recent_dirs"), list) or not defaults["recent_dirs"]:
+        defaults["recent_dirs"] = [defaults["download_dir"]]
+    return defaults
+
+
+def save_settings(settings: dict[str, Any]) -> None:
+    """Persist settings to disk."""
+    cfg_file = get_config_dir() / "settings.json"
+    with cfg_file.open("w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=2, ensure_ascii=False)

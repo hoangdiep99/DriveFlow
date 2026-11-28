@@ -1,0 +1,1453 @@
+const $ = (id) => document.getElementById(id);
+
+let currentSettings = {
+  download_dir: "",
+  recent_dirs: [],
+  speed_mode: "auto",
+  custom_workers: 6,
+  upload_workers: 4,
+  upload_conflict_mode: "skip_same",
+  api_key: "",
+  duplicate_mode: "rename",
+  export_google_docs: true,
+  verify_md5: true,
+  max_speed_mbps: 0,
+  reserve_bandwidth_pct: 20,
+  clipboard_watch: true,
+  notify_on_done: true,
+  minimize_to_tray: true,
+  auto_shutdown_mode: "off",
+};
+
+let logs = [];
+let lastClipText = "";
+let clipTimer = null;
+let previewData = null;
+let previewSelectedIds = new Set();
+let loginGuideUrl = "";
+let expStack = [{ id: "root", name: "My Drive" }];
+let expItemsCache = [];
+let expSortedCache = [];
+let expRenderedCount = 0;
+const EXP_BATCH_SIZE = 150;
+let expViewMode = "md";
+let expSortBy = "name";
+let expSortDir = "asc";
+let expSelectedIds = new Set();
+let expClipboard = { mode: null, ids: [] };
+let lastAuthEmail = "";
+let lastUploadDoneCount = 0;
+let lastJobsSig = "";
+let lastUploadJobsSig = "";
+let expTreeLoaded = false;
+let treeChildrenMap = {};
+let treeExpanded = new Set(["root"]);
+let treeRootName = "Drive của tôi";
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  let val = bytes;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i++;
+  }
+  return `${val.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
+}
+
+function formatSpeed(bps) {
+  if (!bps || bps <= 0) return "";
+  return `${formatBytes(bps)}/s`;
+}
+
+function shortenPath(p) {
+  if (!p) return "...";
+  if (p.length <= 42) return p;
+  const parts = p.split(/[/\\]/);
+  if (parts.length <= 2) return p;
+  return `.../${parts.slice(-2).join("/")}`;
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+window.onBackendEvent = function (type, payload) {
+  if (type === "jobs") {
+    renderJobs(payload);
+  } else if (type === "upload_jobs") {
+    renderUploadJobs(payload);
+    const doneNow = (payload || []).filter((j) => j.status === "done").length;
+    if (doneNow > lastUploadDoneCount) {
+      lastUploadDoneCount = doneNow;
+      if (!$("tabExplorer").classList.contains("hidden")) {
+        refreshExplorerAll();
+      } else {
+        treeChildrenMap = {};
+      }
+    }
+  } else if (type === "log") {
+    appendLog(payload);
+  } else if (type === "auth") {
+    renderAuthStatus(payload);
+    const newEmail = payload.connected === "true" || payload.connected === true ? (payload.email || "__connected__") : "";
+    if (newEmail !== lastAuthEmail) {
+      lastAuthEmail = newEmail;
+      expTreeLoaded = false;
+      treeChildrenMap = {};
+      treeExpanded = new Set(["root"]);
+      expStack = [{ id: "root", name: "My Drive" }];
+      expSelectedIds.clear();
+      if (!$("tabExplorer").classList.contains("hidden")) {
+        initExplorerTreeAndQuota();
+        loadExplorer("root", "");
+      }
+    }
+  } else if (type === "explorer_dropped") {
+    appendLog({
+      ts: new Date().toTimeString().slice(0, 8),
+      level: "info",
+      message: `Đã nhận ${payload.count} mục kéo thả để tải lên Drive.`,
+    });
+  } else if (type === "explorer_op") {
+    const banner = $("expOpBanner");
+    if (payload.busy) {
+      banner.textContent = payload.message || "Đang xử lý...";
+      banner.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+      if (payload.error) {
+        alert(payload.error);
+      }
+      if (payload.refresh) {
+        refreshExplorerAll();
+      }
+    }
+  }
+};
+
+function renderAuthStatus(auth) {
+  const dot = $("authDot");
+  const text = $("authStatusText");
+  const connectBtn = $("connectOauthBtn");
+  const disconnectBtn = $("disconnectOauthBtn");
+  const oauthDesc = $("oauthDesc");
+  const credHint = $("credStatusHint");
+
+  const connected = auth.connected === "true" || auth.connected === true;
+  if (connected) {
+    dot.classList.add("connected");
+    text.textContent = auth.email ? `Đã kết nối (${auth.email})` : "Đã kết nối Google Drive";
+    connectBtn.classList.add("hidden");
+    disconnectBtn.classList.remove("hidden");
+    oauthDesc.textContent = `Đang đăng nhập Google Drive${auth.email ? ` (${auth.email})` : ""}. Tải được cả file riêng tư và thư mục lớn không giới hạn.`;
+  } else {
+    dot.classList.remove("connected");
+    text.textContent = "Chế độ Link công khai";
+    connectBtn.classList.remove("hidden");
+    disconnectBtn.classList.add("hidden");
+    oauthDesc.textContent =
+      "Kết nối tài khoản Google Drive để tải file riêng tư, thư mục lớn không giới hạn 50 file và không bị sót file.";
+  }
+
+  if (auth.has_credentials !== undefined) {
+    credHint.textContent = auth.has_credentials
+      ? "✓ Đã có file credentials.json sẵn sàng."
+      : "Chưa có credentials.json — bấm 'Chọn credentials.json...' để nạp.";
+  }
+}
+
+function formatDownloadJobMeta(job) {
+  const isPaused = job.status === "paused";
+  if (job.status === "queued") return { text: "Đang xếp hàng chờ lượt...", cls: "job-meta" };
+  if (job.status === "scanning") {
+    if (job.total_files > 0) {
+      const sz = job.total_bytes ? ` · ${formatBytes(job.total_bytes)}` : "";
+      return { text: `Đang quét: ${job.total_files.toLocaleString("vi-VN")} file${sz}...`, cls: "job-meta" };
+    }
+    return { text: "Đang quét toàn bộ cấu trúc thư mục Drive...", cls: "job-meta" };
+  }
+  if (job.status === "downloading" || isPaused) {
+    const spd = formatSpeed(job.speed_bps);
+    const bytesInfo = job.total_bytes
+      ? `${formatBytes(job.downloaded_bytes)} / ${formatBytes(job.total_bytes)}`
+      : formatBytes(job.downloaded_bytes);
+    const prefix = isPaused ? "Đã tạm dừng · " : "";
+    return {
+      text: `${prefix}${job.percent}% · ${job.completed_files}/${job.total_files} file · ${bytesInfo}${spd ? ` · ${spd}` : ""} · ${job.elapsed_sec}s`,
+      cls: "job-meta",
+    };
+  }
+  if (job.status === "done") {
+    const dupPart =
+      job.duplicate_files > 0
+        ? ` · ${job.duplicate_files} file trùng tên lưu thành "... (1)"`
+        : "";
+    const skipPart = job.skipped_files > 0 ? ` (${job.skipped_files} bỏ qua/đồng bộ)` : "";
+    const failPart = job.failed_files > 0 ? ` · ${job.failed_files} lỗi` : "";
+    const sizePart = formatBytes(job.downloaded_bytes || job.total_bytes);
+    const outShort = shortenPath(job.output_path);
+    const doneTotal = job.completed_files + (job.skipped_files || 0);
+    return {
+      text: `Đủ ${doneTotal}/${job.total_files} file${skipPart}${dupPart}${failPart} · ${job.elapsed_sec}s · ${sizePart} · → ${outShort}`,
+      cls: "job-meta done-text",
+    };
+  }
+  if (job.status === "cancelled") {
+    return { text: `Đã huỷ tức thì (${job.completed_files}/${job.total_files} file)`, cls: "job-meta" };
+  }
+  return { text: job.error_message || "Lỗi tải file", cls: "job-meta error-text" };
+}
+
+function renderJobs(jobs) {
+  const list = $("jobList");
+  const empty = $("emptyState");
+  const doneCount = jobs.filter((j) => j.status === "done").length;
+  $("doneCountText").textContent = `· ${doneCount} xong`;
+
+  if (!jobs.length) {
+    lastJobsSig = "";
+    list.innerHTML = "";
+    list.appendChild(empty);
+    empty.classList.remove("hidden");
+    return;
+  }
+
+  const sig = jobs.map((j) => `${j.job_id}:${j.status}:${j.can_retry_failed ? 1 : 0}`).join("|");
+  if (sig === lastJobsSig) {
+    // Fast in-place update without rebuilding DOM or breaking button hover/clicks
+    jobs.forEach((job) => {
+      const card = list.querySelector(`.job-item[data-job-id="${job.job_id}"]`);
+      if (!card) return;
+      const titleEl = card.querySelector(".job-title");
+      if (titleEl && titleEl.textContent !== job.title) titleEl.textContent = job.title;
+      const meta = formatDownloadJobMeta(job);
+      const metaEl = card.querySelector(".job-meta");
+      if (metaEl) {
+        metaEl.textContent = meta.text;
+        metaEl.className = meta.cls;
+      }
+      const fillEl = card.querySelector(".progress-fill");
+      if (fillEl) fillEl.style.width = `${job.percent}%`;
+    });
+    return;
+  }
+  lastJobsSig = sig;
+
+  list.innerHTML = jobs
+    .map((job) => {
+      const isRunning = ["queued", "scanning", "downloading"].includes(job.status);
+      const isPaused = job.status === "paused";
+
+      let iconClass = "active";
+      let iconChar = "↻";
+      if (job.status === "done") {
+        iconClass = "done";
+        iconChar = "✓";
+      } else if (job.status === "cancelled" || isPaused) {
+        iconClass = "cancelled";
+        iconChar = isPaused ? "❚❚" : "!";
+      } else if (job.status === "error") {
+        iconClass = "error";
+        iconChar = "✕";
+      }
+
+      const meta = formatDownloadJobMeta(job);
+      const metaHtml = `<div class="${meta.cls}">${escapeHtml(meta.text)}</div>`;
+
+      const progressBar =
+        isRunning || isPaused
+          ? `<div class="progress-track"><div class="progress-fill" style="width:${job.percent}%"></div></div>`
+          : "";
+
+      let actions = "";
+      if (isRunning) {
+        actions = `
+          <button class="btn-pause" onclick="pauseJob('${job.job_id}')">Tạm dừng</button>
+          <button class="btn-cancel" onclick="cancelJob('${job.job_id}')">Huỷ tức thì</button>
+        `;
+      } else if (isPaused) {
+        actions = `
+          <button class="btn-resume" onclick="resumeJob('${job.job_id}')">Tiếp tục</button>
+          <button class="btn-cancel" onclick="cancelJob('${job.job_id}')">Huỷ</button>
+        `;
+      } else {
+        actions = `
+          ${job.can_retry_failed ? `<button class="btn-resume" onclick="retryFailed('${job.job_id}')">Tải lại lỗi</button>` : ""}
+          ${job.status === "done" ? `<button class="icon-action-btn" title="Mở thư mục" onclick="openFolder('${escapeHtml(job.output_path).replace(/\\/g, "\\\\")}')">📁</button>` : ""}
+          <button class="icon-action-btn" title="Xoá khỏi danh sách" onclick="removeJob('${job.job_id}')">×</button>
+        `;
+      }
+
+      return `
+        <div class="job-item" data-job-id="${job.job_id}">
+          <div class="job-status-icon ${iconClass}">${iconChar}</div>
+          <div class="job-info">
+            <div class="job-title">${escapeHtml(job.title)}</div>
+            ${metaHtml}
+            ${progressBar}
+          </div>
+          <div class="job-actions">${actions}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderRecentDirs(dirs, activeDir) {
+  const sel = $("recentDirsSelect");
+  const list = Array.isArray(dirs) && dirs.length ? dirs : activeDir ? [activeDir] : [];
+  sel.innerHTML = list
+    .map(
+      (d) =>
+        `<option value="${escapeHtml(d)}" ${d === activeDir ? "selected" : ""}>${escapeHtml(d)}</option>`
+    )
+    .join("");
+}
+
+function renderLogs() {
+  $("logCount").textContent = String(logs.length);
+  $("logEntries").innerHTML = logs
+    .map(
+      (l) =>
+        `<div class="log-entry ${l.level}">[${escapeHtml(l.ts)}] ${escapeHtml(l.message)}</div>`
+    )
+    .join("");
+}
+
+function appendLog(entry) {
+  logs.unshift(entry);
+  if (logs.length > 200) logs.pop();
+  renderLogs();
+}
+
+async function addLinks() {
+  const input = $("linkInput");
+  const text = input.value.trim();
+  if (!text) return;
+  const res = await window.pywebview.api.add_links(text);
+  if (res && res.ok) {
+    input.value = "";
+  } else if (res && res.error) {
+    appendLog({ ts: new Date().toTimeString().slice(0, 8), level: "error", message: res.error });
+  }
+}
+
+window.pauseJob = async (jobId) => window.pywebview.api.pause_job(jobId);
+window.resumeJob = async (jobId) => window.pywebview.api.resume_job(jobId);
+window.retryFailed = async (jobId) => window.pywebview.api.retry_failed(jobId);
+window.cancelJob = async (jobId) => window.pywebview.api.cancel_job(jobId);
+window.removeJob = async (jobId) => window.pywebview.api.remove_job(jobId);
+window.openFolder = async (path) => window.pywebview.api.open_folder(path);
+
+function updateClipboardWatcher(enabled) {
+  $("clipDot").classList.toggle("active", enabled);
+  if (clipTimer) {
+    clearInterval(clipTimer);
+    clipTimer = null;
+  }
+  if (enabled) {
+    clipTimer = setInterval(async () => {
+      try {
+        const text = await window.pywebview.api.read_clipboard();
+        if (
+          text &&
+          text !== lastClipText &&
+          (text.includes("drive.google.com") || text.includes("docs.google.com"))
+        ) {
+          lastClipText = text;
+          $("linkInput").value = text;
+          appendLog({
+            ts: new Date().toTimeString().slice(0, 8),
+            level: "info",
+            message: "Đã tự động bắt link Drive từ Clipboard.",
+          });
+        }
+      } catch (_) {}
+    }, 1500);
+  }
+}
+
+async function openPreview() {
+  const text = $("linkInput").value.trim();
+  if (!text) return;
+  $("previewModal").classList.remove("hidden");
+  $("previewTitle").textContent = "Đang quét cấu trúc Drive...";
+  $("previewSummary").textContent = "Đang lấy danh sách toàn bộ file...";
+  $("extChips").innerHTML = "";
+  $("previewList").innerHTML = "";
+
+  const res = await window.pywebview.api.preview_link(text);
+  if (!res || !res.ok) {
+    $("previewSummary").textContent = res?.error || "Không thể quét link.";
+    return;
+  }
+
+  previewData = res.preview;
+  previewSelectedIds = new Set(previewData.files.map((f) => f.id));
+  $("previewTitle").textContent = `Xem trước: ${previewData.title}`;
+  renderPreviewModal();
+}
+
+function renderPreviewModal() {
+  if (!previewData) return;
+  const selectedFiles = previewData.files.filter((f) => previewSelectedIds.has(f.id));
+  const selBytes = selectedFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+  $("previewSummary").textContent = `Đã chọn ${selectedFiles.length}/${previewData.total_files} file · ${formatBytes(selBytes)}`;
+
+  $("extChips").innerHTML = Object.entries(previewData.extensions)
+    .map(([ext, cnt]) => {
+      const allExtChecked = previewData.files
+        .filter((f) => f.ext === ext)
+        .every((f) => previewSelectedIds.has(f.id));
+      return `<button class="ext-chip ${allExtChecked ? "active" : ""}" data-ext="${escapeHtml(ext)}">${escapeHtml(ext)} (${cnt})</button>`;
+    })
+    .join("");
+
+  document.querySelectorAll(".ext-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const ext = chip.dataset.ext;
+      const targets = previewData.files.filter((f) => f.ext === ext);
+      const allOn = targets.every((f) => previewSelectedIds.has(f.id));
+      targets.forEach((f) => {
+        if (allOn) previewSelectedIds.delete(f.id);
+        else previewSelectedIds.add(f.id);
+      });
+      renderPreviewModal();
+    });
+  });
+
+  $("previewList").innerHTML = previewData.files
+    .slice(0, 500)
+    .map((f) => {
+      const checked = previewSelectedIds.has(f.id) ? "checked" : "";
+      return `
+        <label class="preview-row">
+          <input type="checkbox" class="preview-chk" data-id="${escapeHtml(f.id)}" ${checked} />
+          <span class="preview-row-name" title="${escapeHtml(f.rel)}">${escapeHtml(f.rel)}</span>
+          <span class="preview-row-size">${formatBytes(f.size)}</span>
+        </label>
+      `;
+    })
+    .join("");
+
+  document.querySelectorAll(".preview-chk").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      if (chk.checked) previewSelectedIds.add(chk.dataset.id);
+      else previewSelectedIds.delete(chk.dataset.id);
+      renderPreviewModal();
+    });
+  });
+}
+
+let initialized = false;
+
+function persistUiState(patch) {
+  Object.assign(currentSettings, patch);
+  if (window.pywebview && window.pywebview.api && window.pywebview.api.save_ui_state) {
+    window.pywebview.api.save_ui_state(patch).catch(() => {});
+  }
+}
+
+function switchTab(target, save = true) {
+  const activeTab = target === "explorer" ? "explorer" : "download";
+  document.querySelectorAll(".mode-tab").forEach((t) => {
+    t.classList.toggle("active", t.dataset.tab === activeTab);
+  });
+  $("tabDownload").classList.toggle("hidden", activeTab !== "download");
+  $("tabExplorer").classList.toggle("hidden", activeTab !== "explorer");
+  if (save) {
+    persistUiState({ active_tab: activeTab });
+  }
+  if (activeTab === "explorer") {
+    const cur = expStack[expStack.length - 1];
+    if (!expTreeLoaded) {
+      initExplorerTreeAndQuota();
+    }
+    loadExplorer(cur.id, "");
+  }
+}
+
+function setLogsExpanded(expanded, save = true) {
+  const body = $("logBody");
+  const chev = $("logChevron");
+  body.classList.toggle("hidden", !expanded);
+  chev.classList.toggle("open", expanded);
+  $("logToggleBtn").setAttribute("aria-expanded", String(expanded));
+  if (save) {
+    persistUiState({ logs_expanded: expanded });
+  }
+}
+
+async function init() {
+  if (initialized) return;
+  initialized = true;
+  const state = await window.pywebview.api.get_initial_state();
+  currentSettings = state.settings;
+  loginGuideUrl = state.login_guide_url || "";
+  const ver = state.version || "2.3.0";
+  $("versionBadge").textContent = `v${ver}`;
+  if ($("footerText")) {
+    $("footerText").textContent = `DriveFlow v${ver} · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive`;
+  }
+  renderRecentDirs(currentSettings.recent_dirs, currentSettings.download_dir);
+  $("autoShutdownSelect").value = currentSettings.auto_shutdown_mode || "off";
+  $("speedModeSelect").value = currentSettings.speed_mode || "auto";
+  $("apiKeyInput").value = currentSettings.api_key || "";
+  $("duplicateModeSelect").value = currentSettings.duplicate_mode || "rename";
+  $("customWorkersInput").value = currentSettings.custom_workers || 6;
+  $("uploadWorkersInput").value = currentSettings.upload_workers || 4;
+  $("uploadConflictSelect").value = currentSettings.upload_conflict_mode || "skip_same";
+  $("maxSpeedInput").value = currentSettings.max_speed_mbps || 0;
+  $("reservePctInput").value =
+    currentSettings.reserve_bandwidth_pct !== undefined ? currentSettings.reserve_bandwidth_pct : 20;
+  $("minimizeTrayCheck").checked = currentSettings.minimize_to_tray !== false;
+  $("exportDocsCheck").checked = currentSettings.export_google_docs !== false;
+  $("verifyMd5Check").checked = currentSettings.verify_md5 !== false;
+  $("notifyDoneCheck").checked = currentSettings.notify_on_done !== false;
+
+  if (Array.isArray(state.logs)) {
+    logs = state.logs;
+    renderLogs();
+  }
+
+  updateClipboardWatcher(currentSettings.clipboard_watch !== false);
+  lastAuthEmail =
+    state.auth && (state.auth.connected === "true" || state.auth.connected === true)
+      ? state.auth.email || "__connected__"
+      : "";
+  renderAuthStatus(state.auth);
+  renderJobs(state.jobs || []);
+  renderUploadJobs(state.upload_jobs || []);
+
+  // Restore saved UI state (view mode, sort, logs open/closed, active tab)
+  if (currentSettings.exp_view_mode) expViewMode = currentSettings.exp_view_mode;
+  if (currentSettings.exp_sort_by) expSortBy = currentSettings.exp_sort_by;
+  if (currentSettings.exp_sort_dir) expSortDir = currentSettings.exp_sort_dir;
+  updateSortViewMenus();
+  setLogsExpanded(Boolean(currentSettings.logs_expanded), false);
+  switchTab(currentSettings.active_tab || "download", false);
+}
+
+$("addBtn").addEventListener("click", addLinks);
+$("previewBtn").addEventListener("click", openPreview);
+$("linkInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") addLinks();
+});
+
+// Drag & Drop URL support
+$("dropZone").addEventListener("dragover", (e) => e.preventDefault());
+$("dropZone").addEventListener("drop", (e) => {
+  e.preventDefault();
+  const dropped = e.dataTransfer?.getData("text/uri-list") || e.dataTransfer?.getData("text/plain");
+  if (dropped) {
+    const input = $("linkInput");
+    input.value = input.value ? `${input.value} ${dropped}` : dropped;
+    input.focus();
+  }
+});
+
+$("pasteBtn").addEventListener("click", async () => {
+  const text = await window.pywebview.api.read_clipboard();
+  if (text) {
+    const input = $("linkInput");
+    input.value = input.value ? `${input.value} ${text}` : text;
+    input.focus();
+  }
+});
+
+$("clipWatchBtn").addEventListener("click", async () => {
+  currentSettings.clipboard_watch = !currentSettings.clipboard_watch;
+  updateClipboardWatcher(currentSettings.clipboard_watch);
+  await window.pywebview.api.save_user_settings(currentSettings);
+});
+
+$("chooseDirBtn").addEventListener("click", async () => {
+  const res = await window.pywebview.api.choose_download_dir();
+  if (res && res.ok) {
+    currentSettings.download_dir = res.path;
+    currentSettings.recent_dirs = res.recent_dirs;
+    renderRecentDirs(res.recent_dirs, res.path);
+  }
+});
+
+$("recentDirsSelect").addEventListener("change", async (e) => {
+  const chosen = e.target.value;
+  const res = await window.pywebview.api.select_recent_dir(chosen);
+  if (res && res.ok) {
+    currentSettings.download_dir = res.path;
+    currentSettings.recent_dirs = res.recent_dirs;
+  }
+});
+
+$("autoShutdownSelect").addEventListener("change", async (e) => {
+  currentSettings.auto_shutdown_mode = e.target.value;
+  await window.pywebview.api.set_auto_shutdown(e.target.value);
+});
+
+$("trayBtn").addEventListener("click", async () => {
+  await window.pywebview.api.hide_to_tray();
+});
+
+$("clearDoneBtn").addEventListener("click", async () => {
+  await window.pywebview.api.clear_completed();
+});
+
+$("logToggleBtn").addEventListener("click", () => {
+  const willExpand = $("logBody").classList.contains("hidden");
+  setLogsExpanded(willExpand, true);
+});
+
+// Preview Modal controls
+$("closePreviewBtn").addEventListener("click", () => $("previewModal").classList.add("hidden"));
+$("previewSelectAllBtn").addEventListener("click", () => {
+  if (!previewData) return;
+  if (previewSelectedIds.size === previewData.files.length) {
+    previewSelectedIds.clear();
+  } else {
+    previewSelectedIds = new Set(previewData.files.map((f) => f.id));
+  }
+  renderPreviewModal();
+});
+$("previewDownloadBtn").addEventListener("click", async () => {
+  if (!previewData || !previewSelectedIds.size) return;
+  await window.pywebview.api.enqueue_filtered(previewData.url, Array.from(previewSelectedIds));
+  $("previewModal").classList.add("hidden");
+  $("linkInput").value = "";
+});
+
+// Settings Modal
+const openModal = () => $("settingsModal").classList.remove("hidden");
+const closeModal = () => $("settingsModal").classList.add("hidden");
+
+$("settingsBtn").addEventListener("click", openModal);
+$("authStatusBtn").addEventListener("click", openModal);
+$("closeSettingsBtn").addEventListener("click", closeModal);
+
+$("connectOauthBtn").addEventListener("click", async () => {
+  const res = await window.pywebview.api.connect_oauth();
+  if (res && !res.ok && res.error) {
+    appendLog({ ts: new Date().toTimeString().slice(0, 8), level: "error", message: res.error });
+    alert(res.error);
+  }
+});
+
+$("disconnectOauthBtn").addEventListener("click", async () => {
+  await window.pywebview.api.disconnect_oauth();
+});
+
+$("importCredsBtn").addEventListener("click", async () => {
+  const res = await window.pywebview.api.import_credentials();
+  if (res && res.ok) {
+    renderAuthStatus(res.auth);
+  }
+});
+
+$("exportLogBtn").addEventListener("click", async () => {
+  const res = await window.pywebview.api.export_logs();
+  if (res && res.ok) {
+    appendLog({
+      ts: new Date().toTimeString().slice(0, 8),
+      level: "success",
+      message: `Đã lưu nhật ký ra: ${res.path}`,
+    });
+  }
+});
+
+$("clearLogBtn").addEventListener("click", async () => {
+  await window.pywebview.api.clear_logs();
+  logs = [];
+  renderLogs();
+});
+
+$("showLoginGuideBtn").addEventListener("click", () => {
+  if (loginGuideUrl) {
+    $("loginGuideImg").src = loginGuideUrl;
+  }
+  $("loginGuideModal").classList.remove("hidden");
+});
+
+$("closeGuideBtn").addEventListener("click", () => {
+  $("loginGuideModal").classList.add("hidden");
+});
+
+$("saveSettingsBtn").addEventListener("click", async () => {
+  currentSettings.speed_mode = $("speedModeSelect").value;
+  currentSettings.api_key = $("apiKeyInput").value.trim();
+  currentSettings.duplicate_mode = $("duplicateModeSelect").value;
+  currentSettings.custom_workers = Number($("customWorkersInput").value || 6);
+  currentSettings.upload_workers = Number($("uploadWorkersInput").value || 4);
+  currentSettings.upload_conflict_mode = $("uploadConflictSelect").value;
+  currentSettings.max_speed_mbps = Number($("maxSpeedInput").value || 0);
+  currentSettings.reserve_bandwidth_pct = Number($("reservePctInput").value || 20);
+  currentSettings.minimize_to_tray = $("minimizeTrayCheck").checked;
+  currentSettings.export_google_docs = $("exportDocsCheck").checked;
+  currentSettings.verify_md5 = $("verifyMd5Check").checked;
+  currentSettings.notify_on_done = $("notifyDoneCheck").checked;
+  await window.pywebview.api.save_user_settings(currentSettings);
+  closeModal();
+});
+
+// --- Tabs & Explorer / Upload ---
+document.querySelectorAll(".mode-tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    switchTab(tab.dataset.tab, true);
+  });
+});
+
+const FOLDER_SVG = `<svg viewBox="0 0 64 52" width="52" height="44"><path d="M4 10C4 6.7 6.7 4 10 4H24L29 10H54C57.3 10 60 12.7 60 16V44C60 47.3 57.3 50 54 50H10C6.7 50 4 47.3 4 44V10Z" fill="#f59e0b"/><path d="M4 16H60V44C60 47.3 57.3 50 54 50H10C6.7 50 4 47.3 4 44V16Z" fill="#fbbf24"/></svg>`;
+const FILE_SVG = `<svg viewBox="0 0 48 56" width="42" height="48"><path d="M8 4H30L42 16V50C42 52.2 40.2 54 38 54H8C5.8 54 4 52.2 4 50V8C4 5.8 5.8 4 8 4Z" fill="#334155"/><path d="M30 4V16H42L30 4Z" fill="#64748b"/><path d="M12 28H34M12 36H34M12 44H24" stroke="#94a3b8" stroke-width="2.5" stroke-linecap="round"/></svg>`;
+
+async function initExplorerTreeAndQuota() {
+  expTreeLoaded = true;
+  const qRes = await window.pywebview.api.explorer_quota();
+  if (qRes && qRes.ok) {
+    const info = qRes.info;
+    treeRootName = `Drive của tôi [${info.user_name}]`;
+    expStack[0].name = treeRootName;
+    const freeStr = info.free_bytes ? `${(info.free_bytes / (1024 ** 3)).toFixed(2)} GB trống` : "Không giới hạn";
+    $("expQuotaText").textContent = `${expItemsCache.length} mục · ${freeStr}`;
+  } else {
+    treeRootName = "Drive của tôi";
+    treeChildrenMap = {};
+    $("expQuotaText").textContent = "Chưa kết nối Google Drive";
+    $("explorerTree").innerHTML = `<div class="tree-loading">Kết nối Google Drive để xem cây thư mục.</div>`;
+    return;
+  }
+  const tRes = await window.pywebview.api.explorer_tree_children("root");
+  if (tRes && tRes.ok) {
+    treeChildrenMap["root"] = tRes.folders;
+  }
+  renderTree();
+}
+
+function renderTreeNode(id, name) {
+  const curId = expStack[expStack.length - 1]?.id;
+  const isExpanded = treeExpanded.has(id);
+  const children = treeChildrenMap[id] || [];
+  const caret = isExpanded ? "▾" : "▸";
+  const childrenHtml = isExpanded
+    ? `<div class="tree-children">${children.map((c) => renderTreeNode(c.id, c.name)).join("")}</div>`
+    : "";
+  return `
+    <div>
+      <div class="tree-node-row ${curId === id ? "active" : ""}" onclick="selectTreeFolder('${id}', '${escapeHtml(name).replace(/'/g, "\\'")}')">
+        <span class="tree-caret" onclick="event.stopPropagation(); toggleTreeFolder('${id}')">${caret}</span>
+        <span>📁</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(name)}</span>
+      </div>
+      ${childrenHtml}
+    </div>
+  `;
+}
+
+function renderTree() {
+  $("explorerTree").innerHTML = renderTreeNode("root", treeRootName);
+}
+
+window.toggleTreeFolder = async (id) => {
+  if (treeExpanded.has(id)) {
+    treeExpanded.delete(id);
+  } else {
+    treeExpanded.add(id);
+    if (!treeChildrenMap[id]) {
+      const res = await window.pywebview.api.explorer_tree_children(id);
+      treeChildrenMap[id] = res && res.ok ? res.folders : [];
+    }
+  }
+  renderTree();
+};
+
+window.selectTreeFolder = (id, name) => {
+  if (id === "root") {
+    expStack = [{ id: "root", name: treeRootName }];
+  } else {
+    expStack = [{ id: "root", name: treeRootName }, { id, name }];
+  }
+  $("expSearchInput").value = "";
+  loadExplorer(id, "");
+  renderTree();
+};
+
+function getItemTypeLabel(item) {
+  if (item.is_folder) return "Thư mục";
+  const ext = (item.name.split(".").pop() || "").toUpperCase();
+  return ext && ext !== item.name.toUpperCase() ? `Tệp ${ext}` : "Tệp";
+}
+
+function getSortedItems() {
+  const arr = [...expItemsCache];
+  const dir = expSortDir === "asc" ? 1 : -1;
+  arr.sort((a, b) => {
+    // Folders always first like Windows Explorer
+    if (a.is_folder !== b.is_folder) return a.is_folder ? -1 : 1;
+    if (expSortBy === "modified") {
+      return (a.modifiedTime || "").localeCompare(b.modifiedTime || "") * dir;
+    }
+    if (expSortBy === "size") {
+      return ((a.size || 0) - (b.size || 0)) * dir;
+    }
+    if (expSortBy === "type") {
+      return getItemTypeLabel(a).localeCompare(getItemTypeLabel(b)) * dir;
+    }
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) * dir;
+  });
+  return arr;
+}
+
+function renderThumbHtml(it, isSmall = false) {
+  if (it.is_folder) {
+    return isSmall ? `<span style="font-size:18px;">📁</span>` : FOLDER_SVG;
+  }
+  if (it.thumbnailLink) {
+    const cls = isSmall ? "details-thumb" : "exp-thumb-img";
+    return `<img src="${escapeHtml(it.thumbnailLink)}" class="${cls}" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display='none'" />`;
+  }
+  return isSmall ? `<span style="font-size:16px;">📄</span>` : FILE_SVG;
+}
+
+function updateSortViewMenus() {
+  document.querySelectorAll("#expSortMenu .exp-menu-item").forEach((el) => {
+    if (el.dataset.sortBy) el.classList.toggle("active", el.dataset.sortBy === expSortBy);
+    if (el.dataset.sortDir) el.classList.toggle("active", el.dataset.sortDir === expSortDir);
+  });
+  document.querySelectorAll("#expViewMenu .exp-menu-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.view === expViewMode);
+  });
+}
+
+function renderExplorerItemHtml(it) {
+  const sel = expSelectedIds.has(it.id) ? "selected" : "";
+  const cut = expClipboard.mode === "cut" && expClipboard.ids.includes(it.id) ? "cut" : "";
+
+  if (["xl", "lg", "md", "sm"].includes(expViewMode)) {
+    return `
+      <div class="exp-item exp-grid-item ${sel} ${cut}" data-id="${it.id}" title="${escapeHtml(it.name)}">
+        <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
+        <div class="exp-item-name">${escapeHtml(it.name)}</div>
+      </div>
+    `;
+  }
+  if (expViewMode === "tiles" || expViewMode === "content") {
+    const sub = it.is_folder
+      ? `Thư mục · ${it.modifiedTime || ""}`
+      : `${getItemTypeLabel(it)} · ${formatBytes(it.size)} · ${it.modifiedTime || ""}`;
+    return `
+      <div class="exp-item exp-tile-item ${sel} ${cut}" data-id="${it.id}" title="${escapeHtml(it.name)}">
+        <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
+        <div class="exp-tile-info">
+          <div class="exp-item-name">${escapeHtml(it.name)}</div>
+          <div class="exp-tile-sub">${escapeHtml(sub)}</div>
+        </div>
+      </div>
+    `;
+  }
+  if (expViewMode === "details") {
+    return `
+      <div class="exp-item details-row ${sel} ${cut}" data-id="${it.id}">
+        <div class="details-name-cell">${renderThumbHtml(it, true)}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(it.name)}</span></div>
+        <span style="color:var(--text-muted);">${escapeHtml(it.modifiedTime || "")}</span>
+        <span style="color:var(--text-muted);">${escapeHtml(getItemTypeLabel(it))}</span>
+        <span style="text-align:right;color:var(--text-muted);">${it.is_folder ? "" : formatBytes(it.size)}</span>
+      </div>
+    `;
+  }
+  return `
+    <div class="exp-item exp-row ${sel} ${cut}" data-id="${it.id}">
+      ${renderThumbHtml(it, true)}
+      <span class="exp-name">${escapeHtml(it.name)}</span>
+    </div>
+  `;
+}
+
+function appendExplorerBatch() {
+  if (expRenderedCount >= expSortedCache.length) return;
+  const listEl = $("explorerList");
+  const nextSlice = expSortedCache.slice(expRenderedCount, expRenderedCount + EXP_BATCH_SIZE);
+  expRenderedCount += nextSlice.length;
+  listEl.insertAdjacentHTML("beforeend", nextSlice.map(renderExplorerItemHtml).join(""));
+}
+
+function syncExplorerSelectionClasses() {
+  const cutSet = expClipboard.mode === "cut" ? new Set(expClipboard.ids) : null;
+  document.querySelectorAll("#explorerList .exp-item").forEach((el) => {
+    const id = el.dataset.id;
+    el.classList.toggle("selected", expSelectedIds.has(id));
+    el.classList.toggle("cut", Boolean(cutSet && cutSet.has(id)));
+  });
+}
+
+function renderExplorerItems() {
+  const listEl = $("explorerList");
+  listEl.className = `explorer-content view-${expViewMode}`;
+  expSortedCache = getSortedItems();
+  expRenderedCount = 0;
+
+  const curQuota = $("expQuotaText").textContent;
+  if (curQuota.includes("·")) {
+    const rightPart = curQuota.split("·").slice(1).join("·");
+    $("expQuotaText").textContent = `${expSortedCache.length} mục ·${rightPart}`;
+  }
+
+  if (!expSortedCache.length) {
+    listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Thư mục trống. Kéo thả file/thư mục từ máy vào đây để tải lên.</div>`;
+    return;
+  }
+
+  listEl.innerHTML =
+    expViewMode === "details"
+      ? `<div class="details-header"><span>Tên</span><span>Ngày sửa</span><span>Loại</span><span style="text-align:right;">Kích thước</span></div>`
+      : "";
+  listEl.scrollTop = 0;
+  appendExplorerBatch();
+}
+
+function getItemById(id) {
+  return expItemsCache.find((x) => x.id === id);
+}
+
+function openItemAction(it) {
+  if (!it) return;
+  if (it.is_folder) {
+    window.openExpFolder(it.id, it.name);
+  } else if (it.thumbnailLink) {
+    $("lightboxTitle").textContent = it.name;
+    $("lightboxImg").src = it.thumbnailLink.replace(/=s\d+/, "=s1200");
+    $("lightboxModal").classList.remove("hidden");
+  }
+}
+
+// Single delegated listeners on #explorerList (no per-item rebinding, zero thumbnail flicker)
+$("explorerList").addEventListener("scroll", () => {
+  const listEl = $("explorerList");
+  if (listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 260) {
+    appendExplorerBatch();
+  }
+});
+
+$("explorerList").addEventListener("click", (e) => {
+  const el = e.target.closest(".exp-item");
+  if (!el) return;
+  e.stopPropagation();
+  hideContextMenu();
+  const id = el.dataset.id;
+  if (e.ctrlKey || e.metaKey) {
+    if (expSelectedIds.has(id)) expSelectedIds.delete(id);
+    else expSelectedIds.add(id);
+  } else {
+    expSelectedIds.clear();
+    expSelectedIds.add(id);
+  }
+  syncExplorerSelectionClasses();
+});
+
+$("explorerList").addEventListener("dblclick", (e) => {
+  const el = e.target.closest(".exp-item");
+  if (!el) return;
+  e.stopPropagation();
+  openItemAction(getItemById(el.dataset.id));
+});
+
+$("explorerList").addEventListener("contextmenu", (e) => {
+  const el = e.target.closest(".exp-item");
+  if (!el) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const id = el.dataset.id;
+  if (!expSelectedIds.has(id)) {
+    expSelectedIds.clear();
+    expSelectedIds.add(id);
+    syncExplorerSelectionClasses();
+  }
+  showItemContextMenu(e.clientX, e.clientY, getItemById(id));
+});
+
+function hideContextMenu() {
+  $("expContextMenu").classList.add("hidden");
+}
+
+function positionContextMenu(menu, x, y) {
+  menu.classList.remove("hidden");
+  const mw = menu.offsetWidth || 210;
+  const mh = menu.offsetHeight || 220;
+  const left = Math.min(x, window.innerWidth - mw - 8);
+  const top = Math.min(y, window.innerHeight - mh - 8);
+  menu.style.left = `${Math.max(6, left)}px`;
+  menu.style.top = `${Math.max(6, top)}px`;
+}
+
+const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+const MOD_KEY = IS_MAC ? "⌘" : "Ctrl+";
+
+function showItemContextMenu(x, y, item) {
+  if (!item) return;
+  const menu = $("expContextMenu");
+  const openLabel = item.is_folder ? "📂 Mở thư mục" : item.thumbnailLink ? "🖼 Xem ảnh thu nhỏ" : "📄 Mở";
+  menu.innerHTML = `
+    <button class="ctx-item" id="ctxOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>
+    <button class="ctx-item" id="ctxShare"><span>🔗 Lấy link share</span></button>
+    <button class="ctx-item" id="ctxDownload"><span>↓ Tải về máy</span></button>
+    <div class="exp-menu-sep"></div>
+    <button class="ctx-item" id="ctxCopy"><span>📋 Sao chép</span><span class="ctx-shortcut">${MOD_KEY}C</span></button>
+    <button class="ctx-item" id="ctxCut"><span>✂ Cắt (Di chuyển)</span><span class="ctx-shortcut">${MOD_KEY}X</span></button>
+    <button class="ctx-item" id="ctxRename"><span>✎ Đổi tên</span><span class="ctx-shortcut">F2</span></button>
+    <button class="ctx-item danger" id="ctxTrash"><span>🗑 Xoá vào thùng rác</span><span class="ctx-shortcut">Del</span></button>
+  `;
+  positionContextMenu(menu, x, y);
+
+  $("ctxOpen").onclick = () => { hideContextMenu(); openItemAction(item); };
+  $("ctxShare").onclick = () => { hideContextMenu(); window.shareExpItem(item.id, item.name); };
+  $("ctxDownload").onclick = () => { hideContextMenu(); window.downloadExpItem(item.id); };
+  $("ctxCopy").onclick = () => { hideContextMenu(); copySelected("copy"); };
+  $("ctxCut").onclick = () => { hideContextMenu(); copySelected("cut"); };
+  $("ctxRename").onclick = () => { hideContextMenu(); window.renameExpItem(item.id, item.name); };
+  $("ctxTrash").onclick = () => { hideContextMenu(); trashSelectedItems(item); };
+}
+
+function showBlankContextMenu(x, y) {
+  const menu = $("expContextMenu");
+  const cur = expStack[expStack.length - 1];
+  menu.innerHTML = `
+    <button class="ctx-item" id="ctxMkdir"><span>📁 Tạo thư mục mới</span></button>
+    <button class="ctx-item" id="ctxPaste"><span>📌 Dán vào đây</span><span class="ctx-shortcut">${MOD_KEY}V</span></button>
+    <button class="ctx-item" id="ctxUpFiles"><span>↑ Tải file lên đây</span></button>
+    <button class="ctx-item" id="ctxUpFolder"><span>📁 Tải thư mục lên đây</span></button>
+    <div class="exp-menu-sep"></div>
+    <button class="ctx-item" id="ctxShareCur"><span>🔗 Lấy link share thư mục này</span></button>
+    <button class="ctx-item" id="ctxRefresh"><span>↻ Làm mới</span><span class="ctx-shortcut">F5</span></button>
+  `;
+  positionContextMenu(menu, x, y);
+
+  $("ctxMkdir").onclick = () => { hideContextMenu(); $("expMkdirBtn").click(); };
+  $("ctxPaste").onclick = () => { hideContextMenu(); pasteHere(); };
+  $("ctxUpFiles").onclick = () => { hideContextMenu(); $("expUploadFilesBtn").click(); };
+  $("ctxUpFolder").onclick = () => { hideContextMenu(); $("expUploadFolderBtn").click(); };
+  $("ctxShareCur").onclick = () => { hideContextMenu(); window.shareExpItem(cur.id, cur.name); };
+  $("ctxRefresh").onclick = () => { hideContextMenu(); refreshExplorerAll(); };
+}
+
+function copySelected(mode) {
+  const ids = Array.from(expSelectedIds);
+  if (!ids.length) return;
+  expClipboard = { mode, ids };
+  syncExplorerSelectionClasses();
+  appendLog({
+    ts: new Date().toTimeString().slice(0, 8),
+    level: "info",
+    message: `${mode === "cut" ? "Đã cắt" : "Đã sao chép"} ${ids.length} mục trên Drive.`,
+  });
+}
+
+async function trashSelectedItems(fallbackItem) {
+  const ids = expSelectedIds.size > 0 ? Array.from(expSelectedIds) : fallbackItem ? [fallbackItem.id] : [];
+  if (!ids.length) return;
+  const label = ids.length === 1 ? `'${(getItemById(ids[0]) || fallbackItem)?.name || ""}'` : `${ids.length} mục đã chọn`;
+  if (!confirm(`Chuyển ${label} vào thùng rác Drive?`)) return;
+  expSelectedIds.clear();
+  syncExplorerSelectionClasses();
+  await window.pywebview.api.explorer_trash_many(ids);
+}
+
+async function pasteHere() {
+  const cur = expStack[expStack.length - 1];
+  if (expClipboard.ids.length > 0) {
+    const mode = expClipboard.mode || "copy";
+    const ids = [...expClipboard.ids];
+    if (mode === "cut") expClipboard = { mode: null, ids: [] };
+    syncExplorerSelectionClasses();
+    const res = await window.pywebview.api.explorer_paste_drive_items(mode, ids, cur.id);
+    if (res && res.ok) {
+      appendLog({
+        ts: new Date().toTimeString().slice(0, 8),
+        level: "info",
+        message: `${mode === "cut" ? "Đang di chuyển" : "Đang sao chép"} ${ids.length} mục vào '${cur.name}'...`,
+      });
+    } else if (res && res.error) {
+      alert(res.error);
+    }
+    return;
+  }
+  // Fallback: check Windows Explorer CF_HDROP clipboard to upload local files!
+  const osRes = await window.pywebview.api.explorer_paste_os_files(cur.id, cur.name);
+  if (osRes && osRes.ok) {
+    appendLog({
+      ts: new Date().toTimeString().slice(0, 8),
+      level: "info",
+      message: `Đã dán ${osRes.count} mục từ máy tính để tải lên '${cur.name}'.`,
+    });
+  }
+}
+
+async function refreshExplorerAll() {
+  const cur = expStack[expStack.length - 1];
+  await initExplorerTreeAndQuota();
+  for (const expId of Array.from(treeExpanded)) {
+    if (expId === "root") continue;
+    const tRes = await window.pywebview.api.explorer_tree_children(expId);
+    if (tRes && tRes.ok) treeChildrenMap[expId] = tRes.folders;
+  }
+  renderTree();
+  await loadExplorer(cur.id, $("expSearchInput").value.trim());
+}
+
+// Sort & View dropdown toggles
+$("expSortBtn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  $("expViewMenu").classList.add("hidden");
+  updateSortViewMenus();
+  $("expSortMenu").classList.toggle("hidden");
+});
+
+$("expViewBtn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  $("expSortMenu").classList.add("hidden");
+  updateSortViewMenus();
+  $("expViewMenu").classList.toggle("hidden");
+});
+
+document.querySelectorAll("#expSortMenu .exp-menu-item").forEach((btn) => {
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (btn.dataset.sortBy) expSortBy = btn.dataset.sortBy;
+    if (btn.dataset.sortDir) expSortDir = btn.dataset.sortDir;
+    $("expSortMenu").classList.add("hidden");
+    persistUiState({ exp_sort_by: expSortBy, exp_sort_dir: expSortDir });
+    renderExplorerItems();
+  });
+});
+
+document.querySelectorAll("#expViewMenu .exp-menu-item").forEach((btn) => {
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (btn.dataset.view) expViewMode = btn.dataset.view;
+    $("expViewMenu").classList.add("hidden");
+    persistUiState({ exp_view_mode: expViewMode });
+    renderExplorerItems();
+  });
+});
+
+$("expMainPane").addEventListener("click", () => {
+  expSelectedIds.clear();
+  syncExplorerSelectionClasses();
+});
+
+$("expMainPane").addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  showBlankContextMenu(e.clientX, e.clientY);
+});
+
+$("expMainPane").addEventListener("dragenter", (e) => {
+  e.preventDefault();
+  $("expDropHint").classList.remove("hidden");
+});
+
+$("expMainPane").addEventListener("dragleave", (e) => {
+  if (!e.currentTarget.contains(e.relatedTarget)) {
+    $("expDropHint").classList.add("hidden");
+  }
+});
+
+$("expMainPane").addEventListener("drop", () => {
+  $("expDropHint").classList.add("hidden");
+});
+
+document.addEventListener("click", () => {
+  hideContextMenu();
+  $("expSortMenu").classList.add("hidden");
+  $("expViewMenu").classList.add("hidden");
+});
+
+document.addEventListener("keydown", (e) => {
+  if ($("tabExplorer").classList.contains("hidden")) return;
+  if (document.activeElement && ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  const ctrl = e.ctrlKey || e.metaKey;
+  const firstId = Array.from(expSelectedIds)[0];
+  const item = firstId ? getItemById(firstId) : null;
+
+  if (ctrl && e.key.toLowerCase() === "c" && expSelectedIds.size > 0) {
+    e.preventDefault();
+    copySelected("copy");
+  } else if (ctrl && e.key.toLowerCase() === "x" && expSelectedIds.size > 0) {
+    e.preventDefault();
+    copySelected("cut");
+  } else if (ctrl && e.key.toLowerCase() === "v") {
+    e.preventDefault();
+    pasteHere();
+  } else if (ctrl && e.key.toLowerCase() === "a") {
+    e.preventDefault();
+    expSelectedIds = new Set(expItemsCache.map((x) => x.id));
+    syncExplorerSelectionClasses();
+  } else if (e.key === "Escape") {
+    expClipboard = { mode: null, ids: [] };
+    expSelectedIds.clear();
+    hideContextMenu();
+    syncExplorerSelectionClasses();
+  } else if (e.key === "F2" && item) {
+    e.preventDefault();
+    window.renameExpItem(item.id, item.name);
+  } else if (e.key === "Delete" && item) {
+    e.preventDefault();
+    trashSelectedItems(item);
+  } else if (e.key === "F5") {
+    e.preventDefault();
+    refreshExplorerAll();
+  } else if (e.key === "Enter" && item) {
+    e.preventDefault();
+    openItemAction(item);
+  }
+});
+
+$("closeLightboxBtn").addEventListener("click", () => $("lightboxModal").classList.add("hidden"));
+
+function renderBreadcrumbs() {
+  $("expBreadcrumbs").innerHTML = expStack
+    .map(
+      (c, idx) =>
+        `<button class="crumb-btn" onclick="jumpCrumb(${idx})">${escapeHtml(c.name)}</button>${idx < expStack.length - 1 ? " / " : ""}`
+    )
+    .join("");
+}
+
+window.jumpCrumb = (idx) => {
+  expStack = expStack.slice(0, idx + 1);
+  loadExplorer(expStack[idx].id, "");
+};
+
+async function loadExplorer(folderId, search) {
+  renderBreadcrumbs();
+  $("explorerList").innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách Google Drive...</div>`;
+  const res = await window.pywebview.api.explorer_list(folderId, search || "");
+  if (!res || !res.ok) {
+    $("explorerList").innerHTML = `<div class="empty-state" style="grid-column:1/-1;">${escapeHtml(res?.error || "Không thể tải danh sách.")}</div>`;
+    return;
+  }
+  const data = res.data;
+  if (data.folder_id !== expStack[expStack.length - 1].id) {
+    expStack[expStack.length - 1] = { id: data.folder_id, name: data.folder_name };
+    renderBreadcrumbs();
+  }
+  expItemsCache = data.items || [];
+  if (!search) {
+    treeChildrenMap[data.folder_id] = expItemsCache
+      .filter((x) => x.is_folder)
+      .map((x) => ({ id: x.id, name: x.name }));
+    renderTree();
+  }
+  renderExplorerItems();
+}
+
+window.openExpFolder = (id, name) => {
+  expStack.push({ id, name });
+  $("expSearchInput").value = "";
+  loadExplorer(id, "");
+  renderTree();
+};
+
+window.shareExpItem = async (id, name) => {
+  const res = await window.pywebview.api.explorer_share(id);
+  if (res && res.ok) {
+    appendLog({
+      ts: new Date().toTimeString().slice(0, 8),
+      level: "success",
+      message: `Đã copy link share '${name}': ${res.link}`,
+    });
+    alert(`Đã tạo & copy link share:\n${res.link}`);
+  } else {
+    alert(res?.error || "Không thể lấy link share.");
+  }
+};
+
+window.downloadExpItem = async (id) => {
+  await window.pywebview.api.explorer_download_item(id);
+  document.querySelector('.mode-tab[data-tab="download"]').click();
+};
+
+window.renameExpItem = async (id, oldName) => {
+  const next = prompt("Nhập tên mới:", oldName);
+  if (!next || next === oldName) return;
+  const res = await window.pywebview.api.explorer_rename(id, next);
+  if (res && res.ok) refreshExplorerAll();
+  else alert(res?.error || "Không thể đổi tên.");
+};
+
+window.trashExpItem = async (id, name) => {
+  if (!confirm(`Chuyển '${name}' vào thùng rác Drive?`)) return;
+  const res = await window.pywebview.api.explorer_trash(id);
+  if (res && res.ok) refreshExplorerAll();
+  else alert(res?.error || "Không thể xoá.");
+};
+
+$("expHomeBtn").addEventListener("click", () => {
+  expStack = [{ id: "root", name: treeRootName || "My Drive" }];
+  $("expSearchInput").value = "";
+  loadExplorer("root", "");
+  renderTree();
+});
+
+$("expUpBtn").addEventListener("click", () => {
+  if (expStack.length > 1) {
+    expStack.pop();
+    loadExplorer(expStack[expStack.length - 1].id, "");
+    renderTree();
+  }
+});
+
+$("expRefreshBtn").addEventListener("click", () => {
+  refreshExplorerAll();
+});
+
+$("expSearchInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    const val = e.target.value.trim();
+    if (val.includes("drive.google.com")) {
+      expStack = [{ id: val, name: "Thư mục từ Link" }];
+      loadExplorer(val, "");
+    } else {
+      loadExplorer(expStack[expStack.length - 1].id, val);
+    }
+  }
+});
+
+$("expMkdirBtn").addEventListener("click", async () => {
+  const name = prompt("Nhập tên thư mục mới:");
+  if (!name) return;
+  const cur = expStack[expStack.length - 1];
+  const res = await window.pywebview.api.explorer_mkdir(cur.id, name);
+  if (res && res.ok) refreshExplorerAll();
+  else alert(res?.error || "Không thể tạo thư mục.");
+});
+
+$("expShareCurrentBtn").addEventListener("click", async () => {
+  const cur = expStack[expStack.length - 1];
+  await window.shareExpItem(cur.id, cur.name);
+});
+
+$("expUploadFilesBtn").addEventListener("click", async () => {
+  const cur = expStack[expStack.length - 1];
+  await window.pywebview.api.upload_pick_files(cur.id, cur.name);
+});
+
+$("expUploadFolderBtn").addEventListener("click", async () => {
+  const cur = expStack[expStack.length - 1];
+  await window.pywebview.api.upload_pick_folder(cur.id, cur.name);
+});
+
+$("clearUploadDoneBtn").addEventListener("click", async () => {
+  await window.pywebview.api.upload_clear_completed();
+});
+
+window.pauseUpload = async (id) => window.pywebview.api.upload_pause(id);
+window.resumeUpload = async (id) => window.pywebview.api.upload_resume(id);
+window.cancelUpload = async (id) => window.pywebview.api.upload_cancel(id);
+window.removeUpload = async (id) => window.pywebview.api.upload_remove(id);
+
+function formatUploadJobMeta(job) {
+  const isPaused = job.status === "paused";
+  if (job.status === "queued") return { text: "Đang xếp hàng tải lên...", cls: "job-meta" };
+  if (job.status === "preparing") return { text: "Đang tạo cấu trúc thư mục trên Drive...", cls: "job-meta" };
+  if (job.status === "uploading" || isPaused) {
+    const spd = formatSpeed(job.speed_bps);
+    return {
+      text: `${isPaused ? "Tạm dừng · " : ""}${job.percent}% · ${job.completed_files}/${job.total_files} file · ${formatBytes(job.uploaded_bytes)} / ${formatBytes(job.total_bytes)}${spd ? ` · ${spd}` : ""} · ${job.elapsed_sec}s`,
+      cls: "job-meta",
+    };
+  }
+  if (job.status === "done") {
+    return {
+      text: `Đã tải lên ${job.completed_files + job.skipped_files}/${job.total_files} file → ${job.target_folder_name} · ${job.elapsed_sec}s`,
+      cls: "job-meta done-text",
+    };
+  }
+  if (job.status === "cancelled") return { text: "Đã huỷ tức thì", cls: "job-meta" };
+  return { text: job.error_message || "Lỗi tải lên", cls: "job-meta error-text" };
+}
+
+function renderUploadJobs(jobs) {
+  const list = $("uploadJobList");
+  const empty = $("uploadEmptyState");
+  const doneCount = jobs.filter((j) => j.status === "done").length;
+  $("uploadDoneCountText").textContent = `· ${doneCount} xong`;
+
+  if (!jobs.length) {
+    lastUploadJobsSig = "";
+    list.innerHTML = "";
+    list.appendChild(empty);
+    empty.classList.remove("hidden");
+    return;
+  }
+
+  const sig = jobs.map((j) => `${j.job_id}:${j.status}`).join("|");
+  if (sig === lastUploadJobsSig) {
+    jobs.forEach((job) => {
+      const card = list.querySelector(`.job-item[data-job-id="${job.job_id}"]`);
+      if (!card) return;
+      const meta = formatUploadJobMeta(job);
+      const metaEl = card.querySelector(".job-meta");
+      if (metaEl) {
+        metaEl.textContent = meta.text;
+        metaEl.className = meta.cls;
+      }
+      const fillEl = card.querySelector(".progress-fill");
+      if (fillEl) fillEl.style.width = `${job.percent}%`;
+    });
+    return;
+  }
+  lastUploadJobsSig = sig;
+
+  list.innerHTML = jobs
+    .map((job) => {
+      const isRunning = ["queued", "preparing", "uploading"].includes(job.status);
+      const isPaused = job.status === "paused";
+      let iconClass = "active";
+      let iconChar = "↑";
+      if (job.status === "done") {
+        iconClass = "done";
+        iconChar = "✓";
+      } else if (job.status === "cancelled" || isPaused) {
+        iconClass = "cancelled";
+        iconChar = isPaused ? "❚❚" : "!";
+      } else if (job.status === "error") {
+        iconClass = "error";
+        iconChar = "✕";
+      }
+
+      const meta = formatUploadJobMeta(job);
+      const bar =
+        isRunning || isPaused
+          ? `<div class="progress-track"><div class="progress-fill" style="width:${job.percent}%"></div></div>`
+          : "";
+
+      let actions = "";
+      if (isRunning) {
+        actions = `<button class="btn-pause" onclick="pauseUpload('${job.job_id}')">Tạm dừng</button><button class="btn-cancel" onclick="cancelUpload('${job.job_id}')">Huỷ</button>`;
+      } else if (isPaused) {
+        actions = `<button class="btn-resume" onclick="resumeUpload('${job.job_id}')">Tiếp tục</button><button class="btn-cancel" onclick="cancelUpload('${job.job_id}')">Huỷ</button>`;
+      } else {
+        actions = `<button class="icon-action-btn" onclick="removeUpload('${job.job_id}')">×</button>`;
+      }
+
+      return `
+        <div class="job-item" data-job-id="${job.job_id}">
+          <div class="job-status-icon ${iconClass}">${iconChar}</div>
+          <div class="job-info">
+            <div class="job-title">${escapeHtml(job.title)}</div>
+            <div class="${meta.cls}">${escapeHtml(meta.text)}</div>
+            ${bar}
+          </div>
+          <div class="job-actions">${actions}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+if (window.pywebview && window.pywebview.api) {
+  init();
+} else {
+  window.addEventListener("pywebviewready", init);
+}

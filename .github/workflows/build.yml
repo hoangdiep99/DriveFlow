@@ -1,0 +1,94 @@
+name: Build & Release DriveFlow (Windows & macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pyinstaller
+      - name: Restore OAuth credentials from Secret
+        shell: pwsh
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: |
+          if ($env:GOOGLE_CREDENTIALS_JSON) {
+            Set-Content -Path "credentials.json" -Value $env:GOOGLE_CREDENTIALS_JSON -Encoding UTF8
+          }
+      - run: build\build_win.bat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DriveFlow-Windows-x64
+          path: dist/DriveFlow.exe
+
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pyinstaller
+      - name: Restore OAuth credentials from Secret
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: |
+          if [ -n "$GOOGLE_CREDENTIALS_JSON" ]; then
+            printf '%s' "$GOOGLE_CREDENTIALS_JSON" > credentials.json
+          fi
+      - run: chmod +x build/build_mac.sh && ./build/build_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DriveFlow-macOS-arm64
+          path: dist/DriveFlow-macOS-*.dmg
+
+  build-macos-intel:
+    runs-on: macos-13
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pyinstaller
+      - name: Restore OAuth credentials from Secret
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: |
+          if [ -n "$GOOGLE_CREDENTIALS_JSON" ]; then
+            printf '%s' "$GOOGLE_CREDENTIALS_JSON" > credentials.json
+          fi
+      - run: chmod +x build/build_mac.sh && ./build/build_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DriveFlow-macOS-x86_64
+          path: dist/DriveFlow-macOS-*.dmg
+
+  publish-release:
+    needs: [build-windows, build-macos-arm64, build-macos-intel]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" release-assets/* \
+            --title "DriveFlow $TAG" \
+            --notes "Bản phát hành chính thức **DriveFlow $TAG** cho Windows (x64) và macOS (Apple Silicon & Intel). Xem hướng dẫn chi tiết tại README." \
+            || gh release upload "$TAG" release-assets/* --clobber

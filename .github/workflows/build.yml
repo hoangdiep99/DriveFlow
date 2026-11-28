@@ -89,6 +89,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           gh release create "$TAG" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "DriveFlow $TAG" \
             --notes "Bản phát hành chính thức **DriveFlow $TAG** cho Windows (x64) và macOS (Apple Silicon & Intel). Xem hướng dẫn chi tiết tại README." \
-            || gh release upload "$TAG" release-assets/* --clobber
+            || gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber

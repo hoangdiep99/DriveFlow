@@ -919,7 +919,7 @@ body {
 
 .explorer-card {
   flex: 1;
-  min-height: 220px;
+  min-height: 120px;
   display: flex;
   flex-direction: column;
   padding: 12px 14px;
@@ -956,20 +956,61 @@ body {
   gap: 12px;
 }
 
+.panel-resizer {
+  height: 10px;
+  margin: -5px 0;
+  cursor: ns-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  z-index: 5;
+}
+
+.resizer-grip {
+  width: 52px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  transition: background 0.15s, width 0.15s;
+}
+
+.panel-resizer:hover .resizer-grip,
+.panel-resizer.dragging .resizer-grip {
+  width: 84px;
+  background: #38bdf8;
+}
+
+.card-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .upload-queue-card {
   flex-shrink: 0;
-  max-height: 170px;
+  height: 210px;
+  min-height: 110px;
+  max-height: 75vh;
   display: flex;
   flex-direction: column;
   padding: 10px 14px;
 }
 
+.upload-queue-card.expanded {
+  flex: 1;
+  height: auto !important;
+  max-height: none !important;
+}
+
 .upload-queue-card .card-header {
   margin-bottom: 8px;
+  flex-shrink: 0;
 }
 
 .upload-queue-card .job-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
 }
 

@@ -541,6 +541,10 @@ async function init() {
   if (currentSettings.exp_sort_by) expSortBy = currentSettings.exp_sort_by;
   if (currentSettings.exp_sort_dir) expSortDir = currentSettings.exp_sort_dir;
   updateSortViewMenus();
+  if (currentSettings.upload_panel_height) {
+    const h = Math.max(110, Math.min(600, Number(currentSettings.upload_panel_height)));
+    $("uploadQueueCard").style.height = `${h}px`;
+  }
   setLogsExpanded(Boolean(currentSettings.logs_expanded), false);
   switchTab(currentSettings.active_tab || "download", false);
 }
@@ -1454,6 +1458,50 @@ $("checkUpdateBtn").addEventListener("click", async () => {
 $("clearUploadDoneBtn").addEventListener("click", async () => {
   await window.pywebview.api.upload_clear_completed();
 });
+
+// Resizable Upload Queue Panel + Full Expand Toggle
+let isUploadExpanded = false;
+$("toggleExpandUploadBtn").addEventListener("click", () => {
+  isUploadExpanded = !isUploadExpanded;
+  $("uploadQueueCard").classList.toggle("expanded", isUploadExpanded);
+  $("explorerCard").classList.toggle("hidden", isUploadExpanded);
+  $("uploadPanelResizer").classList.toggle("hidden", isUploadExpanded);
+  $("toggleExpandUploadBtn").textContent = isUploadExpanded ? "⤡ Thu gọn" : "⤢ Mở rộng";
+});
+
+(() => {
+  const resizer = $("uploadPanelResizer");
+  const uploadCard = $("uploadQueueCard");
+  let dragging = false;
+  let startY = 0;
+  let startH = 210;
+
+  resizer.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    dragging = true;
+    startY = e.clientY;
+    startH = uploadCard.getBoundingClientRect().height;
+    resizer.classList.add("dragging");
+    document.body.style.cursor = "ns-resize";
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const delta = startY - e.clientY; // drag up = taller upload queue
+    const maxH = Math.max(240, window.innerHeight - 280);
+    const nextH = Math.max(110, Math.min(maxH, Math.round(startH + delta)));
+    uploadCard.style.height = `${nextH}px`;
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove("dragging");
+    document.body.style.cursor = "";
+    const finalH = Math.round(uploadCard.getBoundingClientRect().height);
+    persistUiState({ upload_panel_height: finalH });
+  });
+})();
 
 window.pauseUpload = async (id) => window.pywebview.api.upload_pause(id);
 window.resumeUpload = async (id) => window.pywebview.api.upload_resume(id);

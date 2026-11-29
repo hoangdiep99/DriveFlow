@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "DriveFlow"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.4.1"
 
 SPEED_WORKERS = {
     "auto": 6,
@@ -129,6 +129,7 @@ def load_settings() -> dict[str, Any]:
         "exp_sort_by": "name",
         "exp_sort_dir": "asc",
         "logs_expanded": False,
+        "upload_panel_height": 210,
     }
     if cfg_file.exists():
         try:

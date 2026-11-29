@@ -185,7 +185,14 @@ class AppBridge:
             pass
 
     def save_ui_state(self, patch: dict[str, Any]) -> dict[str, Any]:
-        allowed = {"active_tab", "exp_view_mode", "exp_sort_by", "exp_sort_dir", "logs_expanded"}
+        allowed = {
+            "active_tab",
+            "exp_view_mode",
+            "exp_sort_by",
+            "exp_sort_dir",
+            "logs_expanded",
+            "upload_panel_height",
+        }
         changed = False
         for k, v in (patch or {}).items():
             if k in allowed:

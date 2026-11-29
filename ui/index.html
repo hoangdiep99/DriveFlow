@@ -21,7 +21,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>DriveFlow</h1>
-            <span class="version-badge" id="versionBadge">v2.4.0</span>
+            <span class="version-badge" id="versionBadge">v2.4.1</span>
           </div>
         </div>
       </div>
@@ -140,7 +140,7 @@
 
     <!-- Explorer & Upload Tab -->
     <div id="tabExplorer" class="tab-panel hidden">
-      <section class="card explorer-card">
+      <section class="card explorer-card" id="explorerCard">
         <div class="explorer-topbar">
           <div class="explorer-cloud-title">☁ GOOGLE DRIVE (ĐÁM MÂY)</div>
           <div class="explorer-quota" id="expQuotaText">Đang tải thông tin...</div>
@@ -214,13 +214,20 @@
         </div>
       </section>
 
-      <section class="card upload-queue-card">
+      <div class="panel-resizer" id="uploadPanelResizer" title="Kéo lên / xuống để chỉnh kích thước Danh sách tải lên">
+        <span class="resizer-grip"></span>
+      </div>
+
+      <section class="card upload-queue-card" id="uploadQueueCard">
         <div class="card-header">
           <div class="card-title-group">
             <h2>Danh sách tải lên</h2>
             <span class="muted-count" id="uploadDoneCountText">· 0 xong</span>
           </div>
-          <button class="btn-secondary btn-sm" id="clearUploadDoneBtn">Xoá mục đã xong</button>
+          <div class="card-header-actions">
+            <button class="btn-secondary btn-sm" id="toggleExpandUploadBtn" title="Mở rộng toàn khung Danh sách tải lên">⤢ Mở rộng</button>
+            <button class="btn-secondary btn-sm" id="clearUploadDoneBtn">Xoá mục đã xong</button>
+          </div>
         </div>
         <div class="job-list" id="uploadJobList">
           <div class="empty-state" id="uploadEmptyState">

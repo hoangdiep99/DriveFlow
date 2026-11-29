@@ -17,7 +17,7 @@ from typing import Any, Callable, Optional
 
 import requests
 
-from core.config import FOLDER_MIME
+from core.config import FOLDER_MIME, estimate_eta_seconds, format_duration_vi
 from core.downloader import BandwidthLimiter, compute_file_md5
 from core.drive_auth import DriveAuthManager
 from core.notifier import notify_desktop
@@ -334,6 +334,7 @@ class UploadJob:
     total_bytes: int = 0
     uploaded_bytes: int = 0
     speed_bps: float = 0.0
+    eta_sec: float = 0.0
     elapsed_sec: float = 0.0
     error_message: str = ""
     tasks: list[UploadFileTask] = field(default_factory=list, repr=False)
@@ -363,6 +364,7 @@ class UploadJob:
             "uploaded_bytes": self.uploaded_bytes,
             "percent": round(pct, 1),
             "speed_bps": self.speed_bps,
+            "eta_sec": round(self.eta_sec, 1),
             "elapsed_sec": round(self.elapsed_sec, 1),
             "error_message": self.error_message,
         }
@@ -442,7 +444,45 @@ class UploadManager:
         self._queue.put(jid)
         self._log("info", f"Đã thêm '{title}' vào hàng đợi tải lên → {target_folder_name}")
         self._emit_jobs()
+        threading.Thread(target=self._prescan_local_stats, args=(job,), daemon=True).start()
         return job.to_dict()
+
+    def _prescan_local_stats(self, job: UploadJob) -> None:
+        """Quick local stat scan for queued uploads so total size & queue ETA appear immediately."""
+        total_files = 0
+        total_bytes = 0
+        try:
+            for raw_p in job.local_paths:
+                if job.status != "queued" or self._is_stopped(job):
+                    return
+                p = Path(raw_p)
+                if not p.exists():
+                    continue
+                if p.is_file():
+                    total_files += 1
+                    total_bytes += p.stat().st_size
+                elif p.is_dir():
+                    for dirpath, _, filenames in os.walk(p):
+                        if job.status != "queued" or self._is_stopped(job):
+                            return
+                        for fname in filenames:
+                            fpath = Path(dirpath) / fname
+                            try:
+                                if fpath.is_file():
+                                    total_files += 1
+                                    total_bytes += fpath.stat().st_size
+                            except OSError:
+                                pass
+        except Exception:
+            return
+        updated = False
+        with self._lock:
+            if job.status == "queued" and not job.tasks:
+                job.total_files = total_files
+                job.total_bytes = total_bytes
+                updated = True
+        if updated:
+            self._emit_jobs()
 
     def pause_job(self, job_id: str) -> bool:
         with self._lock:
@@ -452,6 +492,7 @@ class UploadManager:
             job.pause_event.set()
             job.status = "paused"
             job.speed_bps = 0.0
+            job.eta_sec = 0.0
             self._log("warn", f"Tạm dừng tải lên: {job.title}")
         self._emit_jobs()
         return True
@@ -477,6 +518,7 @@ class UploadManager:
             if job.status in ("queued", "preparing", "uploading", "paused"):
                 job.status = "cancelled"
                 job.speed_bps = 0.0
+                job.eta_sec = 0.0
                 self._log("warn", f"Huỷ tức thì tải lên: {job.title}")
         self._emit_jobs()
         return True
@@ -588,6 +630,7 @@ class UploadManager:
 
     def _process_job(self, job: UploadJob) -> None:
         start_time = time.time()
+        prev_elapsed = job.elapsed_sec
         svc = self.auth.get_service()
         if svc is None:
             raise RuntimeError("Chưa kết nối tài khoản Google Drive.")
@@ -670,20 +713,34 @@ class UploadManager:
         self._emit_jobs()
 
         progress_lock = threading.Lock()
-        last_emit = [time.time()]
-        speed_window = [time.time(), 0]
+        transfer_start = time.time()
+        last_emit = [transfer_start]
+        speed_window = [transfer_start, 0]
+        session_bytes = [0]
+        ema_speed = [0.0]
 
-        def on_chunk(nbytes: int) -> None:
+        def on_chunk(nbytes: int, counted_for_speed: bool = True) -> None:
             with progress_lock:
                 job.uploaded_bytes += nbytes
-                speed_window[1] += nbytes
+                if counted_for_speed:
+                    speed_window[1] += nbytes
+                    session_bytes[0] += nbytes
                 now = time.time()
                 dt = now - speed_window[0]
                 if dt >= 0.5:
-                    job.speed_bps = speed_window[1] / dt
+                    inst = speed_window[1] / dt
+                    if inst > 0:
+                        ema_speed[0] = inst if ema_speed[0] <= 0 else (0.3 * inst + 0.7 * ema_speed[0])
+                    elif ema_speed[0] > 0:
+                        ema_speed[0] *= 0.85
+                    job.speed_bps = ema_speed[0]
                     speed_window[0] = now
                     speed_window[1] = 0
-                job.elapsed_sec = now - start_time
+                remaining = max(0, job.total_bytes - job.uploaded_bytes)
+                job.eta_sec = estimate_eta_seconds(
+                    remaining, ema_speed[0], session_bytes[0], now - transfer_start
+                )
+                job.elapsed_sec = prev_elapsed + (now - start_time)
                 if now - last_emit[0] >= 0.2:
                     last_emit[0] = now
                     self._emit_jobs()
@@ -713,10 +770,11 @@ class UploadManager:
                         job.failed_files += 1
                         if err:
                             self._log("error", err)
-                    job.elapsed_sec = time.time() - start_time
+                    job.elapsed_sec = prev_elapsed + (time.time() - start_time)
 
         job.speed_bps = 0.0
-        job.elapsed_sec = time.time() - start_time
+        job.eta_sec = 0.0
+        job.elapsed_sec = prev_elapsed + (time.time() - start_time)
 
         if job.cancel_event.is_set():
             job.status = "cancelled"
@@ -733,7 +791,7 @@ class UploadManager:
         else:
             job.status = "done"
             done_total = job.completed_files + job.skipped_files
-            msg = f"Tải lên hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {job.elapsed_sec:.1f}s"
+            msg = f"Tải lên hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}"
             self._log("success", msg)
             if job.notify_on_done:
                 notify_desktop("DriveFlow — Tải lên xong", msg)
@@ -744,7 +802,7 @@ class UploadManager:
         job: UploadJob,
         task: UploadFileTask,
         existing_files: dict[str, dict[str, Any]],
-        on_chunk: Callable[[int], None],
+        on_chunk: Callable[..., None],
     ) -> tuple[str, str]:
         existing = existing_files.get(task.name)
         overwrite_id: Optional[str] = None
@@ -753,7 +811,7 @@ class UploadManager:
                 if int(existing.get("size") or -1) == task.size:
                     remote_md5 = existing.get("md5Checksum")
                     if not remote_md5 or compute_file_md5(task.local_path) == remote_md5:
-                        on_chunk(task.size)
+                        on_chunk(task.size, counted_for_speed=False)
                         return "skipped", ""
             elif job.conflict_mode == "overwrite":
                 overwrite_id = existing["id"]

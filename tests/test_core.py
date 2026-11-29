@@ -107,5 +107,47 @@ def test_updater_semver_comparison():
 
     assert is_newer_version("v2.4.0", "2.3.0") is True
     assert is_newer_version("v2.4.1", "2.4.0") is True
+    assert is_newer_version("v2.4.2", "2.4.1") is True
     assert is_newer_version("v2.4.0", "2.4.0") is False
     assert is_newer_version("v2.3.9", "2.4.0") is False
+
+
+def test_format_duration_vi_and_eta_estimation():
+    from core.config import estimate_eta_seconds, format_duration_vi
+
+    assert format_duration_vi(0) == "0s"
+    assert format_duration_vi(45.2) == "45s"
+    assert format_duration_vi(1396.4) == "23p 16s"
+    assert format_duration_vi(3780) == "1g 03p"
+    assert format_duration_vi(90000) == "1 ngày 1g"
+
+    # Remaining 20 MB at 5 MB/s (EMA & session avg aligned) -> 4s
+    eta = estimate_eta_seconds(20 * 1024 * 1024, 5 * 1024 * 1024, 50 * 1024 * 1024, 10.0)
+    assert abs(eta - 4.0) < 0.01
+
+    # Remaining 0 -> 0s
+    assert estimate_eta_seconds(0, 5 * 1024 * 1024, 10 * 1024 * 1024, 5.0) == 0.0
+    # Zero speed -> 0s
+    assert estimate_eta_seconds(10_000, 0.0, 0, 0.0) == 0.0
+
+
+def test_upload_prescan_local_stats(tmp_path: Path):
+    from core.drive_auth import DriveAuthManager
+    from core.uploader import UploadJob, UploadManager
+
+    sub = tmp_path / "album"
+    sub.mkdir()
+    (sub / "a.nef").write_bytes(b"x" * 1200)
+    (sub / "b.nef").write_bytes(b"y" * 800)
+
+    mgr = UploadManager(auth=DriveAuthManager(), on_event=lambda *_: None)
+    job = UploadJob(
+        job_id="t1",
+        local_paths=[str(sub)],
+        target_folder_id="root",
+        target_folder_name="My Drive",
+        status="queued",
+    )
+    mgr._prescan_local_stats(job)
+    assert job.total_files == 2
+    assert job.total_bytes == 2000

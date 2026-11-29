@@ -22,6 +22,8 @@ from core.config import (
     GOOGLE_EXPORT_FORMATS,
     SHORTCUT_MIME,
     SPEED_WORKERS,
+    estimate_eta_seconds,
+    format_duration_vi,
     get_config_dir,
     sanitize_filename,
 )
@@ -114,6 +116,7 @@ class DownloadJob:
     total_bytes: int = 0
     downloaded_bytes: int = 0
     speed_bps: float = 0.0
+    eta_sec: float = 0.0
     elapsed_sec: float = 0.0
     error_message: str = ""
     created_at: float = field(default_factory=time.time)
@@ -147,6 +150,7 @@ class DownloadJob:
             "downloaded_bytes": self.downloaded_bytes,
             "percent": round(pct, 1),
             "speed_bps": self.speed_bps,
+            "eta_sec": round(self.eta_sec, 1),
             "elapsed_sec": round(self.elapsed_sec, 1),
             "error_message": self.error_message,
             "can_retry_failed": len(self.failed_tasks) > 0,
@@ -470,6 +474,7 @@ class DownloadManager:
             job.pause_event.set()
             job.status = "paused"
             job.speed_bps = 0.0
+            job.eta_sec = 0.0
             self._log("warn", f"Đã tạm dừng (giữ file .part): {job.title}")
         self._emit_jobs()
         return True
@@ -509,6 +514,7 @@ class DownloadManager:
             if job.status in ("queued", "scanning", "downloading", "paused"):
                 job.status = "cancelled"
                 job.speed_bps = 0.0
+                job.eta_sec = 0.0
                 self._log("warn", f"Huỷ tức thì: {job.title or job.target.item_id}")
         self._emit_jobs()
         return True
@@ -564,6 +570,7 @@ class DownloadManager:
 
     def _process_job(self, job: DownloadJob, retry_only: bool = False) -> None:
         start_time = time.time()
+        prev_elapsed = job.elapsed_sec
         api_key = self.get_api_key()
 
         if retry_only and job.failed_tasks:
@@ -678,20 +685,33 @@ class DownloadManager:
             workers = SPEED_WORKERS.get(job.speed_mode, 6)
             self.limiter.set_limit_mbps(self._user_max_mbps)
         progress_lock = threading.Lock()
-        last_emit = [time.time()]
-        speed_window = [time.time(), 0]
+        transfer_start = time.time()
+        last_emit = [transfer_start]
+        speed_window = [transfer_start, 0]
+        session_bytes = [0]
+        ema_speed = [0.0]
 
         def on_chunk(nbytes: int) -> None:
             with progress_lock:
                 job.downloaded_bytes += nbytes
                 speed_window[1] += nbytes
+                session_bytes[0] += nbytes
                 now = time.time()
                 dt = now - speed_window[0]
                 if dt >= 0.5:
-                    job.speed_bps = speed_window[1] / dt
+                    inst = speed_window[1] / dt
+                    if inst > 0:
+                        ema_speed[0] = inst if ema_speed[0] <= 0 else (0.3 * inst + 0.7 * ema_speed[0])
+                    elif ema_speed[0] > 0:
+                        ema_speed[0] *= 0.85
+                    job.speed_bps = ema_speed[0]
                     speed_window[0] = now
                     speed_window[1] = 0
-                job.elapsed_sec = now - start_time
+                remaining = max(0, job.total_bytes - job.downloaded_bytes)
+                job.eta_sec = estimate_eta_seconds(
+                    remaining, ema_speed[0], session_bytes[0], now - transfer_start
+                )
+                job.elapsed_sec = prev_elapsed + (now - start_time)
                 if now - last_emit[0] >= 0.2:
                     last_emit[0] = now
                     self._emit_jobs()
@@ -714,10 +734,11 @@ class DownloadManager:
                         job.failed_tasks.append(task)
                         if err:
                             self._log("error", err)
-                    job.elapsed_sec = time.time() - start_time
+                    job.elapsed_sec = prev_elapsed + (time.time() - start_time)
 
         job.speed_bps = 0.0
-        job.elapsed_sec = time.time() - start_time
+        job.eta_sec = 0.0
+        job.elapsed_sec = prev_elapsed + (time.time() - start_time)
 
         if job.cancel_event.is_set():
             job.status = "cancelled"
@@ -735,7 +756,7 @@ class DownloadManager:
         else:
             job.status = "done"
             done_total = job.completed_files + job.skipped_files
-            msg = f"Hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {job.elapsed_sec:.1f}s"
+            msg = f"Hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}"
             self._log("success", msg)
             if job.notify_on_done:
                 notify_desktop("DriveFlow — Tải xong", msg)

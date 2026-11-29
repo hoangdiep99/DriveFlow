@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "DriveFlow"
-APP_VERSION = "2.4.1"
+APP_VERSION = "2.4.2"
 
 SPEED_WORKERS = {
     "auto": 6,
@@ -149,3 +149,43 @@ def save_settings(settings: dict[str, Any]) -> None:
     cfg_file = get_config_dir() / "settings.json"
     with cfg_file.open("w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2, ensure_ascii=False)
+
+
+def estimate_eta_seconds(
+    remaining_bytes: int,
+    ema_speed_bps: float,
+    session_bytes: int = 0,
+    session_elapsed_sec: float = 0.0,
+) -> float:
+    """Estimate smooth remaining transfer time (seconds) blending EMA and session average speed."""
+    if remaining_bytes <= 0:
+        return 0.0
+    session_avg = (
+        session_bytes / session_elapsed_sec
+        if session_elapsed_sec >= 3.0 and session_bytes > 0
+        else 0.0
+    )
+    if ema_speed_bps > 0 and session_avg > 0:
+        eff_speed = 0.65 * ema_speed_bps + 0.35 * session_avg
+    else:
+        eff_speed = ema_speed_bps or session_avg
+    if eff_speed <= 0:
+        return 0.0
+    return remaining_bytes / eff_speed
+
+
+def format_duration_vi(seconds: float) -> str:
+    """Format duration in seconds into a concise Vietnamese string."""
+    if seconds <= 0:
+        return "0s"
+    total = max(1, int(round(seconds)))
+    if total < 60:
+        return f"{total}s"
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days} ngày {hours}g" if hours > 0 else f"{days} ngày"
+    if hours > 0:
+        return f"{hours}g {mins:02d}p" if mins > 0 else f"{hours}g"
+    return f"{mins}p {secs:02d}s" if secs > 0 else f"{mins}p"

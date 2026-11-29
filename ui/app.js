@@ -63,6 +63,46 @@ function formatSpeed(bps) {
   return `${formatBytes(bps)}/s`;
 }
 
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
+  const total = Math.max(1, Math.round(seconds));
+  if (total < 60) return `${total}s`;
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return hours > 0 ? `${days} ngày ${hours}g` : `${days} ngày`;
+  if (hours > 0) return mins > 0 ? `${hours}g ${String(mins).padStart(2, "0")}p` : `${hours}g`;
+  return secs > 0 ? `${mins}p ${String(secs).padStart(2, "0")}s` : `${mins}p`;
+}
+
+function formatFinishClock(etaSec) {
+  if (!Number.isFinite(etaSec) || etaSec < 60 || etaSec >= 86400 * 7) return "";
+  const now = new Date();
+  const fin = new Date(now.getTime() + etaSec * 1000);
+  const hh = String(fin.getHours()).padStart(2, "0");
+  const mm = String(fin.getMinutes()).padStart(2, "0");
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startOfFin = new Date(fin.getFullYear(), fin.getMonth(), fin.getDate());
+  const dayDiff = Math.round((startOfFin - startOfToday) / 86400000);
+  const suffix = dayDiff === 1 ? " ngày mai" : dayDiff > 1 ? ` (+${dayDiff} ngày)` : "";
+  return `xong ~${hh}:${mm}${suffix}`;
+}
+
+function resolveJobEtaSec(job, doneBytes) {
+  if (job.eta_sec && job.eta_sec > 0) return job.eta_sec;
+  const remaining = Math.max(0, (job.total_bytes || 0) - (doneBytes || 0));
+  if (remaining > 0 && job.speed_bps > 0) return remaining / job.speed_bps;
+  return 0;
+}
+
+function formatEtaLabel(etaSec, includeClock = true) {
+  if (!Number.isFinite(etaSec) || etaSec <= 0) return "";
+  const dur = formatDuration(etaSec);
+  const clock = includeClock ? formatFinishClock(etaSec) : "";
+  return clock ? `Còn ~${dur} (${clock})` : `Còn ~${dur}`;
+}
+
 function shortenPath(p) {
   if (!p) return "...";
   if (p.length <= 42) return p;
@@ -189,8 +229,10 @@ function formatDownloadJobMeta(job) {
       ? `${formatBytes(job.downloaded_bytes)} / ${formatBytes(job.total_bytes)}`
       : formatBytes(job.downloaded_bytes);
     const prefix = isPaused ? "Đã tạm dừng · " : "";
+    const etaPart = !isPaused ? formatEtaLabel(resolveJobEtaSec(job, job.downloaded_bytes)) : "";
+    const elapsedPart = job.elapsed_sec > 0 ? `Đã chạy ${formatDuration(job.elapsed_sec)}` : "";
     return {
-      text: `${prefix}${job.percent}% · ${job.completed_files}/${job.total_files} file · ${bytesInfo}${spd ? ` · ${spd}` : ""} · ${job.elapsed_sec}s`,
+      text: `${prefix}${job.percent}% · ${job.completed_files}/${job.total_files} file · ${bytesInfo}${spd ? ` · ${spd}` : ""}${etaPart ? ` · ${etaPart}` : ""}${elapsedPart ? ` · ${elapsedPart}` : ""}`,
       cls: "job-meta",
     };
   }
@@ -205,7 +247,7 @@ function formatDownloadJobMeta(job) {
     const outShort = shortenPath(job.output_path);
     const doneTotal = job.completed_files + (job.skipped_files || 0);
     return {
-      text: `Đủ ${doneTotal}/${job.total_files} file${skipPart}${dupPart}${failPart} · ${job.elapsed_sec}s · ${sizePart} · → ${outShort}`,
+      text: `Đủ ${doneTotal}/${job.total_files} file${skipPart}${dupPart}${failPart} · ${formatDuration(job.elapsed_sec)} · ${sizePart} · → ${outShort}`,
       cls: "job-meta done-text",
     };
   }
@@ -219,7 +261,19 @@ function renderJobs(jobs) {
   const list = $("jobList");
   const empty = $("emptyState");
   const doneCount = jobs.filter((j) => j.status === "done").length;
-  $("doneCountText").textContent = `· ${doneCount} xong`;
+  const activeJob = jobs.find((j) => j.status === "downloading");
+  const runningCount = jobs.filter((j) => ["downloading", "scanning"].includes(j.status)).length;
+  const queuedCount = jobs.filter((j) => j.status === "queued").length;
+  const headerParts = [];
+  if (runningCount > 0) headerParts.push(`${runningCount} đang tải`);
+  if (queuedCount > 0) headerParts.push(`${queuedCount} chờ`);
+  headerParts.push(`${doneCount} xong`);
+  if (activeJob) {
+    const activeEta = resolveJobEtaSec(activeJob, activeJob.downloaded_bytes);
+    const etaLabel = formatEtaLabel(activeEta, false);
+    if (etaLabel) headerParts.push(etaLabel);
+  }
+  $("doneCountText").textContent = `· ${headerParts.join(" · ")}`;
 
   if (!jobs.length) {
     lastJobsSig = "";
@@ -242,6 +296,7 @@ function renderJobs(jobs) {
       if (metaEl) {
         metaEl.textContent = meta.text;
         metaEl.className = meta.cls;
+        metaEl.title = meta.text;
       }
       const fillEl = card.querySelector(".progress-fill");
       if (fillEl) fillEl.style.width = `${job.percent}%`;
@@ -269,7 +324,7 @@ function renderJobs(jobs) {
       }
 
       const meta = formatDownloadJobMeta(job);
-      const metaHtml = `<div class="${meta.cls}">${escapeHtml(meta.text)}</div>`;
+      const metaHtml = `<div class="${meta.cls}" title="${escapeHtml(meta.text)}">${escapeHtml(meta.text)}</div>`;
 
       const progressBar =
         isRunning || isPaused
@@ -1508,20 +1563,36 @@ window.resumeUpload = async (id) => window.pywebview.api.upload_resume(id);
 window.cancelUpload = async (id) => window.pywebview.api.upload_cancel(id);
 window.removeUpload = async (id) => window.pywebview.api.upload_remove(id);
 
-function formatUploadJobMeta(job) {
+function formatUploadJobMeta(job, activeSpeedBps = 0) {
   const isPaused = job.status === "paused";
-  if (job.status === "queued") return { text: "Đang xếp hàng tải lên...", cls: "job-meta" };
+  if (job.status === "queued") {
+    if (job.total_files > 0) {
+      const sz = job.total_bytes ? ` · ${formatBytes(job.total_bytes)}` : "";
+      const qEta =
+        activeSpeedBps > 0 && job.total_bytes > 0
+          ? ` · Ước tính ~${formatDuration(job.total_bytes / activeSpeedBps)}`
+          : "";
+      return {
+        text: `Đang xếp hàng · ${job.total_files.toLocaleString("vi-VN")} file${sz}${qEta}`,
+        cls: "job-meta",
+      };
+    }
+    return { text: "Đang xếp hàng tải lên...", cls: "job-meta" };
+  }
   if (job.status === "preparing") return { text: "Đang tạo cấu trúc thư mục trên Drive...", cls: "job-meta" };
   if (job.status === "uploading" || isPaused) {
     const spd = formatSpeed(job.speed_bps);
+    const etaPart = !isPaused ? formatEtaLabel(resolveJobEtaSec(job, job.uploaded_bytes)) : "";
+    const elapsedPart = job.elapsed_sec > 0 ? `Đã chạy ${formatDuration(job.elapsed_sec)}` : "";
     return {
-      text: `${isPaused ? "Tạm dừng · " : ""}${job.percent}% · ${job.completed_files}/${job.total_files} file · ${formatBytes(job.uploaded_bytes)} / ${formatBytes(job.total_bytes)}${spd ? ` · ${spd}` : ""} · ${job.elapsed_sec}s`,
+      text: `${isPaused ? "Tạm dừng · " : ""}${job.percent}% · ${job.completed_files}/${job.total_files} file · ${formatBytes(job.uploaded_bytes)} / ${formatBytes(job.total_bytes)}${spd ? ` · ${spd}` : ""}${etaPart ? ` · ${etaPart}` : ""}${elapsedPart ? ` · ${elapsedPart}` : ""}`,
       cls: "job-meta",
     };
   }
   if (job.status === "done") {
+    const sz = job.total_bytes ? ` · ${formatBytes(job.total_bytes)}` : "";
     return {
-      text: `Đã tải lên ${job.completed_files + job.skipped_files}/${job.total_files} file → ${job.target_folder_name} · ${job.elapsed_sec}s`,
+      text: `Đã tải lên ${job.completed_files + job.skipped_files}/${job.total_files} file → ${job.target_folder_name}${sz} · ${formatDuration(job.elapsed_sec)}`,
       cls: "job-meta done-text",
     };
   }
@@ -1533,7 +1604,34 @@ function renderUploadJobs(jobs) {
   const list = $("uploadJobList");
   const empty = $("uploadEmptyState");
   const doneCount = jobs.filter((j) => j.status === "done").length;
-  $("uploadDoneCountText").textContent = `· ${doneCount} xong`;
+  const activeJob = jobs.find((j) => j.status === "uploading");
+  let activeSpeedBps = 0;
+  let activeEtaSec = 0;
+  if (activeJob) {
+    activeEtaSec = resolveJobEtaSec(activeJob, activeJob.uploaded_bytes);
+    const activeRem = Math.max(0, (activeJob.total_bytes || 0) - (activeJob.uploaded_bytes || 0));
+    activeSpeedBps =
+      activeEtaSec > 0 && activeRem > 0 ? activeRem / activeEtaSec : activeJob.speed_bps || 0;
+  }
+  const queuedJobs = jobs.filter((j) => j.status === "queued");
+  const runningCount = jobs.filter((j) => ["uploading", "preparing"].includes(j.status)).length;
+  const headerParts = [];
+  if (runningCount > 0) headerParts.push(`${runningCount} đang tải`);
+  if (queuedJobs.length > 0) headerParts.push(`${queuedJobs.length} chờ`);
+  headerParts.push(`${doneCount} xong`);
+  if (activeEtaSec > 0) {
+    const queuedBytes = queuedJobs.reduce((acc, j) => acc + (j.total_bytes || 0), 0);
+    if (queuedBytes > 0 && activeSpeedBps > 0) {
+      const totalEtaSec = activeEtaSec + queuedBytes / activeSpeedBps;
+      const clock = formatFinishClock(totalEtaSec);
+      headerParts.push(
+        `Tổng còn ~${formatDuration(totalEtaSec)}${clock ? ` (${clock})` : ""}`
+      );
+    } else {
+      headerParts.push(formatEtaLabel(activeEtaSec, false));
+    }
+  }
+  $("uploadDoneCountText").textContent = `· ${headerParts.join(" · ")}`;
 
   if (!jobs.length) {
     lastUploadJobsSig = "";
@@ -1548,11 +1646,12 @@ function renderUploadJobs(jobs) {
     jobs.forEach((job) => {
       const card = list.querySelector(`.job-item[data-job-id="${job.job_id}"]`);
       if (!card) return;
-      const meta = formatUploadJobMeta(job);
+      const meta = formatUploadJobMeta(job, activeSpeedBps);
       const metaEl = card.querySelector(".job-meta");
       if (metaEl) {
         metaEl.textContent = meta.text;
         metaEl.className = meta.cls;
+        metaEl.title = meta.text;
       }
       const fillEl = card.querySelector(".progress-fill");
       if (fillEl) fillEl.style.width = `${job.percent}%`;
@@ -1578,7 +1677,7 @@ function renderUploadJobs(jobs) {
         iconChar = "✕";
       }
 
-      const meta = formatUploadJobMeta(job);
+      const meta = formatUploadJobMeta(job, activeSpeedBps);
       const bar =
         isRunning || isPaused
           ? `<div class="progress-track"><div class="progress-fill" style="width:${job.percent}%"></div></div>`
@@ -1598,7 +1697,7 @@ function renderUploadJobs(jobs) {
           <div class="job-status-icon ${iconClass}">${iconChar}</div>
           <div class="job-info">
             <div class="job-title">${escapeHtml(job.title)}</div>
-            <div class="${meta.cls}">${escapeHtml(meta.text)}</div>
+            <div class="${meta.cls}" title="${escapeHtml(meta.text)}">${escapeHtml(meta.text)}</div>
             ${bar}
           </div>
           <div class="job-actions">${actions}</div>

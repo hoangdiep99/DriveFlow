@@ -21,7 +21,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>DriveFlow</h1>
-            <span class="version-badge" id="versionBadge">v2.3.0</span>
+            <span class="version-badge" id="versionBadge">v2.4.0</span>
           </div>
         </div>
       </div>
@@ -53,6 +53,16 @@
         </button>
       </div>
     </header>
+
+    <!-- Update Available Banner -->
+    <div class="update-banner hidden" id="updateBanner">
+      <span id="updateBannerText">✨ Đã có phiên bản DriveFlow mới!</span>
+      <div class="update-banner-actions">
+        <button class="btn-primary btn-sm" id="updateDownloadBtn">Tải bản mới</button>
+        <button class="btn-mini" id="updateWebBtn">Trang tải</button>
+        <button class="icon-close" id="updateDismissBtn" style="font-size:18px;">×</button>
+      </div>
+    </div>
 
     <!-- Mode Tabs -->
     <nav class="mode-tabs">
@@ -360,7 +370,8 @@
           </label>
         </div>
       </div>
-      <div class="modal-footer">
+      <div class="modal-footer" style="justify-content: space-between;">
+        <button class="btn-secondary btn-sm" id="checkUpdateBtn">↻ Kiểm tra cập nhật</button>
         <button class="btn-primary" id="saveSettingsBtn">Lưu cài đặt</button>
       </div>
     </div>

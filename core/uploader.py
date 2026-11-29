@@ -23,6 +23,12 @@ from core.drive_auth import DriveAuthManager
 from core.notifier import notify_desktop
 
 
+VIRTUAL_SHARED = "__shared__"
+VIRTUAL_DRIVES = "__drives__"
+VIRTUAL_TRASH = "__trash__"
+VIRTUAL_ROOTS = {VIRTUAL_SHARED, VIRTUAL_DRIVES, VIRTUAL_TRASH}
+
+
 class DriveExplorer:
     """Explorer-like operations on Google Drive (list, mkdir, share link, rename, trash)."""
 
@@ -50,9 +56,46 @@ class DriveExplorer:
             "user_name": user.get("displayName") or user.get("emailAddress") or "Drive của tôi",
         }
 
+    def list_shared_drives(self) -> list[dict[str, Any]]:
+        svc = self._require_service()
+        drives: list[dict[str, Any]] = []
+        page_token: Optional[str] = None
+        try:
+            while True:
+                resp = svc.drives().list(pageSize=100, pageToken=page_token).execute()
+                for d in resp.get("drives", []):
+                    drives.append(
+                        {
+                            "id": d["id"],
+                            "name": d.get("name", d["id"]),
+                            "mimeType": FOLDER_MIME,
+                            "is_folder": True,
+                            "size": 0,
+                            "modifiedTime": "",
+                            "webViewLink": f"https://drive.google.com/drive/folders/{d['id']}",
+                            "shared": True,
+                            "thumbnailLink": "",
+                            "hasThumbnail": False,
+                        }
+                    )
+                page_token = resp.get("nextPageToken")
+                if not page_token:
+                    break
+        except Exception:
+            pass
+        return drives
+
     def list_subfolders(self, folder_id: str = "root") -> list[dict[str, str]]:
         svc = self._require_service()
-        q = f"'{folder_id}' in parents and mimeType = '{FOLDER_MIME}' and trashed = false"
+        if folder_id == VIRTUAL_TRASH:
+            return []
+        if folder_id == VIRTUAL_DRIVES:
+            return [{"id": d["id"], "name": d["name"]} for d in self.list_shared_drives()]
+        if folder_id == VIRTUAL_SHARED:
+            q = f"sharedWithMe = true and mimeType = '{FOLDER_MIME}' and trashed = false"
+        else:
+            q = f"'{folder_id}' in parents and mimeType = '{FOLDER_MIME}' and trashed = false"
+
         folders: list[dict[str, str]] = []
         page_token: Optional[str] = None
         while True:
@@ -80,8 +123,24 @@ class DriveExplorer:
         svc = self._require_service()
         folder_name = "My Drive"
         parents: list[str] = []
+        is_trash = folder_id == VIRTUAL_TRASH
 
-        if folder_id != "root":
+        if folder_id == VIRTUAL_DRIVES and not search_query.strip():
+            return {
+                "folder_id": VIRTUAL_DRIVES,
+                "folder_name": "Bộ nhớ dùng chung",
+                "parents": [],
+                "is_trash": False,
+                "items": self.list_shared_drives(),
+            }
+
+        if folder_id == VIRTUAL_SHARED:
+            folder_name = "Được chia sẻ với tôi"
+        elif folder_id == VIRTUAL_TRASH:
+            folder_name = "Thùng rác"
+        elif folder_id == VIRTUAL_DRIVES:
+            folder_name = "Bộ nhớ dùng chung"
+        elif folder_id != "root":
             meta = (
                 svc.files()
                 .get(
@@ -96,7 +155,11 @@ class DriveExplorer:
 
         if search_query.strip():
             escaped = search_query.strip().replace("'", "\\'")
-            q = f"name contains '{escaped}' and trashed = false"
+            q = f"name contains '{escaped}' and trashed = {'true' if is_trash else 'false'}"
+        elif folder_id == VIRTUAL_SHARED:
+            q = "sharedWithMe = true and trashed = false"
+        elif folder_id == VIRTUAL_TRASH:
+            q = "trashed = true"
         else:
             q = f"'{folder_id}' in parents and trashed = false"
 
@@ -140,10 +203,13 @@ class DriveExplorer:
             "folder_id": folder_id,
             "folder_name": folder_name,
             "parents": parents,
+            "is_trash": is_trash,
             "items": items,
         }
 
     def create_folder(self, parent_id: str, name: str) -> dict[str, Any]:
+        if parent_id in VIRTUAL_ROOTS:
+            raise RuntimeError("Vui lòng mở một thư mục cụ thể (ví dụ trong Drive của tôi) trước khi tạo thư mục mới.")
         svc = self._require_service()
         body = {
             "name": name.strip(),
@@ -189,6 +255,20 @@ class DriveExplorer:
         svc.files().update(
             fileId=file_id, body={"trashed": True}, supportsAllDrives=True
         ).execute()
+
+    def restore_item(self, file_id: str) -> None:
+        svc = self._require_service()
+        svc.files().update(
+            fileId=file_id, body={"trashed": False}, supportsAllDrives=True
+        ).execute()
+
+    def delete_permanently(self, file_id: str) -> None:
+        svc = self._require_service()
+        svc.files().delete(fileId=file_id, supportsAllDrives=True).execute()
+
+    def empty_trash(self) -> None:
+        svc = self._require_service()
+        svc.files().emptyTrash().execute()
 
     def move_item(self, file_id: str, target_parent_id: str) -> None:
         svc = self._require_service()

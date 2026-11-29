@@ -40,6 +40,8 @@ let lastUploadDoneCount = 0;
 let lastJobsSig = "";
 let lastUploadJobsSig = "";
 let expTreeLoaded = false;
+let isExpTrashView = false;
+let pendingUpdateInfo = null;
 let treeChildrenMap = {};
 let treeExpanded = new Set(["root"]);
 let treeRootName = "Drive của tôi";
@@ -128,8 +130,17 @@ window.onBackendEvent = function (type, payload) {
         refreshExplorerAll();
       }
     }
+  } else if (type === "update_available") {
+    showUpdateBanner(payload);
   }
 };
+
+function showUpdateBanner(info) {
+  if (!info || !info.has_update) return;
+  pendingUpdateInfo = info;
+  $("updateBannerText").textContent = `✨ Đã có bản mới DriveFlow v${info.latest_version} (hiện tại v${info.current_version})`;
+  $("updateBanner").classList.remove("hidden");
+}
 
 function renderAuthStatus(auth) {
   const dot = $("authDot");
@@ -726,19 +737,21 @@ async function initExplorerTreeAndQuota() {
   renderTree();
 }
 
-function renderTreeNode(id, name) {
+function renderTreeNode(id, name, icon = "📁", expandable = true) {
   const curId = expStack[expStack.length - 1]?.id;
-  const isExpanded = treeExpanded.has(id);
+  const isExpanded = expandable && treeExpanded.has(id);
   const children = treeChildrenMap[id] || [];
-  const caret = isExpanded ? "▾" : "▸";
+  const caretHtml = expandable
+    ? `<span class="tree-caret" onclick="event.stopPropagation(); toggleTreeFolder('${id}')">${isExpanded ? "▾" : "▸"}</span>`
+    : `<span class="tree-caret"></span>`;
   const childrenHtml = isExpanded
-    ? `<div class="tree-children">${children.map((c) => renderTreeNode(c.id, c.name)).join("")}</div>`
+    ? `<div class="tree-children">${children.map((c) => renderTreeNode(c.id, c.name, "📁", true)).join("")}</div>`
     : "";
   return `
     <div>
       <div class="tree-node-row ${curId === id ? "active" : ""}" onclick="selectTreeFolder('${id}', '${escapeHtml(name).replace(/'/g, "\\'")}')">
-        <span class="tree-caret" onclick="event.stopPropagation(); toggleTreeFolder('${id}')">${caret}</span>
-        <span>📁</span>
+        ${caretHtml}
+        <span>${icon}</span>
         <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(name)}</span>
       </div>
       ${childrenHtml}
@@ -747,10 +760,17 @@ function renderTreeNode(id, name) {
 }
 
 function renderTree() {
-  $("explorerTree").innerHTML = renderTreeNode("root", treeRootName);
+  $("explorerTree").innerHTML =
+    renderTreeNode("root", treeRootName, "📁", true) +
+    `<div class="tree-section-sep"></div>` +
+    renderTreeNode("__shared__", "Được chia sẻ với tôi", "👥", true) +
+    renderTreeNode("__drives__", "Bộ nhớ dùng chung", "🏢", true) +
+    `<div class="tree-section-sep"></div>` +
+    renderTreeNode("__trash__", "Thùng rác", "🗑", false);
 }
 
 window.toggleTreeFolder = async (id) => {
+  if (id === "__trash__") return;
   if (treeExpanded.has(id)) {
     treeExpanded.delete(id);
   } else {
@@ -766,6 +786,12 @@ window.toggleTreeFolder = async (id) => {
 window.selectTreeFolder = (id, name) => {
   if (id === "root") {
     expStack = [{ id: "root", name: treeRootName }];
+  } else if (id === "__shared__") {
+    expStack = [{ id: "__shared__", name: "Được chia sẻ với tôi" }];
+  } else if (id === "__drives__") {
+    expStack = [{ id: "__drives__", name: "Bộ nhớ dùng chung" }];
+  } else if (id === "__trash__") {
+    expStack = [{ id: "__trash__", name: "Thùng rác" }];
   } else {
     expStack = [{ id: "root", name: treeRootName }, { id, name }];
   }
@@ -987,6 +1013,18 @@ const MOD_KEY = IS_MAC ? "⌘" : "Ctrl+";
 function showItemContextMenu(x, y, item) {
   if (!item) return;
   const menu = $("expContextMenu");
+  if (isExpTrashView) {
+    menu.innerHTML = `
+      <button class="ctx-item" id="ctxRestore"><span>♻️ Khôi phục</span></button>
+      <div class="exp-menu-sep"></div>
+      <button class="ctx-item danger" id="ctxDeletePerm"><span>🔥 Xoá vĩnh viễn</span><span class="ctx-shortcut">Del</span></button>
+    `;
+    positionContextMenu(menu, x, y);
+    $("ctxRestore").onclick = () => { hideContextMenu(); restoreSelectedItems(item); };
+    $("ctxDeletePerm").onclick = () => { hideContextMenu(); deletePermanentSelectedItems(item); };
+    return;
+  }
+
   const openLabel = item.is_folder ? "📂 Mở thư mục" : item.thumbnailLink ? "🖼 Xem ảnh thu nhỏ" : "📄 Mở";
   menu.innerHTML = `
     <button class="ctx-item" id="ctxOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>
@@ -1012,6 +1050,22 @@ function showItemContextMenu(x, y, item) {
 function showBlankContextMenu(x, y) {
   const menu = $("expContextMenu");
   const cur = expStack[expStack.length - 1];
+  if (isExpTrashView) {
+    menu.innerHTML = `
+      <button class="ctx-item danger" id="ctxEmptyTrash"><span>🔥 Dọn sạch thùng rác</span></button>
+      <div class="exp-menu-sep"></div>
+      <button class="ctx-item" id="ctxRefresh"><span>↻ Làm mới</span><span class="ctx-shortcut">F5</span></button>
+    `;
+    positionContextMenu(menu, x, y);
+    $("ctxEmptyTrash").onclick = async () => {
+      hideContextMenu();
+      if (!confirm("Xoá vĩnh viễn toàn bộ file trong Thùng rác Google Drive? Hành động này không thể hoàn tác!")) return;
+      await window.pywebview.api.explorer_empty_trash();
+    };
+    $("ctxRefresh").onclick = () => { hideContextMenu(); refreshExplorerAll(); };
+    return;
+  }
+
   menu.innerHTML = `
     <button class="ctx-item" id="ctxMkdir"><span>📁 Tạo thư mục mới</span></button>
     <button class="ctx-item" id="ctxPaste"><span>📌 Dán vào đây</span><span class="ctx-shortcut">${MOD_KEY}V</span></button>
@@ -1044,6 +1098,10 @@ function copySelected(mode) {
 }
 
 async function trashSelectedItems(fallbackItem) {
+  if (isExpTrashView) {
+    await deletePermanentSelectedItems(fallbackItem);
+    return;
+  }
   const ids = expSelectedIds.size > 0 ? Array.from(expSelectedIds) : fallbackItem ? [fallbackItem.id] : [];
   if (!ids.length) return;
   const label = ids.length === 1 ? `'${(getItemById(ids[0]) || fallbackItem)?.name || ""}'` : `${ids.length} mục đã chọn`;
@@ -1051,6 +1109,24 @@ async function trashSelectedItems(fallbackItem) {
   expSelectedIds.clear();
   syncExplorerSelectionClasses();
   await window.pywebview.api.explorer_trash_many(ids);
+}
+
+async function restoreSelectedItems(fallbackItem) {
+  const ids = expSelectedIds.size > 0 ? Array.from(expSelectedIds) : fallbackItem ? [fallbackItem.id] : [];
+  if (!ids.length) return;
+  expSelectedIds.clear();
+  syncExplorerSelectionClasses();
+  await window.pywebview.api.explorer_restore_many(ids);
+}
+
+async function deletePermanentSelectedItems(fallbackItem) {
+  const ids = expSelectedIds.size > 0 ? Array.from(expSelectedIds) : fallbackItem ? [fallbackItem.id] : [];
+  if (!ids.length) return;
+  const label = ids.length === 1 ? `'${(getItemById(ids[0]) || fallbackItem)?.name || ""}'` : `${ids.length} mục đã chọn`;
+  if (!confirm(`Xoá vĩnh viễn ${label}? Hành động này không thể hoàn tác!`)) return;
+  expSelectedIds.clear();
+  syncExplorerSelectionClasses();
+  await window.pywebview.api.explorer_delete_permanent_many(ids);
 }
 
 async function pasteHere() {
@@ -1232,7 +1308,8 @@ async function loadExplorer(folderId, search) {
     renderBreadcrumbs();
   }
   expItemsCache = data.items || [];
-  if (!search) {
+  isExpTrashView = Boolean(data.is_trash);
+  if (!search && !isExpTrashView) {
     treeChildrenMap[data.folder_id] = expItemsCache
       .filter((x) => x.is_folder)
       .map((x) => ({ id: x.id, name: x.name }));
@@ -1329,12 +1406,49 @@ $("expShareCurrentBtn").addEventListener("click", async () => {
 
 $("expUploadFilesBtn").addEventListener("click", async () => {
   const cur = expStack[expStack.length - 1];
-  await window.pywebview.api.upload_pick_files(cur.id, cur.name);
+  const res = await window.pywebview.api.upload_pick_files(cur.id, cur.name);
+  if (res && !res.ok && res.error) alert(res.error);
 });
 
 $("expUploadFolderBtn").addEventListener("click", async () => {
   const cur = expStack[expStack.length - 1];
-  await window.pywebview.api.upload_pick_folder(cur.id, cur.name);
+  const res = await window.pywebview.api.upload_pick_folder(cur.id, cur.name);
+  if (res && !res.ok && res.error) alert(res.error);
+});
+
+// Auto-update banner & manual check
+$("updateDownloadBtn").addEventListener("click", () => {
+  if (pendingUpdateInfo?.download_url) {
+    window.pywebview.api.open_external_url(pendingUpdateInfo.download_url);
+  }
+});
+$("updateWebBtn").addEventListener("click", () => {
+  window.pywebview.api.open_external_url(
+    pendingUpdateInfo?.page_url || "https://hoangdiep99.github.io/DriveFlow/"
+  );
+});
+$("updateDismissBtn").addEventListener("click", () => {
+  $("updateBanner").classList.add("hidden");
+});
+$("checkUpdateBtn").addEventListener("click", async () => {
+  const btn = $("checkUpdateBtn");
+  const oldText = btn.textContent;
+  btn.textContent = "Đang kiểm tra...";
+  btn.disabled = true;
+  try {
+    const res = await window.pywebview.api.check_updates();
+    if (res && res.has_update) {
+      showUpdateBanner(res);
+      alert(`Đã có bản mới DriveFlow v${res.latest_version}! Bấm "Tải bản mới" trên thanh thông báo để cập nhật.`);
+    } else if (res && res.ok) {
+      alert(`Bạn đang dùng phiên bản mới nhất (v${res.current_version}).`);
+    } else {
+      alert("Không thể kiểm tra cập nhật lúc này. Vui lòng kiểm tra kết nối mạng.");
+    }
+  } finally {
+    btn.textContent = oldText;
+    btn.disabled = false;
+  }
 });
 
 $("clearUploadDoneBtn").addEventListener("click", async () => {

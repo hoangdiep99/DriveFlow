@@ -100,3 +100,12 @@ def test_log_trim_keeps_recent_lines(tmp_path: Path):
     assert len(lines) == 1000
     assert lines[0] == "line-500"
     assert lines[-1] == "line-1499"
+
+
+def test_updater_semver_comparison():
+    from core.updater import is_newer_version
+
+    assert is_newer_version("v2.4.0", "2.3.0") is True
+    assert is_newer_version("v2.4.1", "2.4.0") is True
+    assert is_newer_version("v2.4.0", "2.4.0") is False
+    assert is_newer_version("v2.3.9", "2.4.0") is False

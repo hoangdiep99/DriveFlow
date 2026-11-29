@@ -9,6 +9,8 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +25,8 @@ from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
 from core.notifier import trigger_power_action
-from core.uploader import DriveExplorer, UploadManager
+from core.updater import check_for_updates
+from core.uploader import VIRTUAL_ROOTS, DriveExplorer, UploadManager
 
 
 def get_resource_base() -> Path:
@@ -357,12 +360,15 @@ class AppBridge:
             return {"ok": False, "error": str(exc)}
 
     def explorer_upload_paths(self, paths: list[str], folder_id: str = "", folder_name: str = "") -> dict[str, Any]:
+        target_id = folder_id or self._current_exp_folder_id or "root"
+        if target_id in VIRTUAL_ROOTS:
+            return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (Drive của tôi / Shared Drive) trước khi tải lên."}
         valid = [p for p in (paths or []) if p and Path(p).exists()]
         if not valid:
             return {"ok": False, "error": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."}
         self._uploader.enqueue(
             local_paths=valid,
-            target_folder_id=folder_id or self._current_exp_folder_id or "root",
+            target_folder_id=target_id,
             target_folder_name=folder_name or self._current_exp_folder_name or "My Drive",
             upload_workers=int(self._settings.get("upload_workers", 4) or 4),
             conflict_mode=self._settings.get("upload_conflict_mode", "skip_same"),
@@ -496,9 +502,89 @@ class AppBridge:
     def explorer_download_item(self, item_id: str) -> dict[str, Any]:
         return self.add_links(item_id)
 
+    def check_updates(self) -> dict[str, Any]:
+        info = check_for_updates(APP_VERSION)
+        if info.get("has_update"):
+            self._emit_to_ui("update_available", info)
+        return info
+
+    def open_external_url(self, url: str) -> None:
+        if url and url.startswith(("https://", "http://")):
+            webbrowser.open(url)
+
+    def explorer_restore_many(self, file_ids: list[str]) -> dict[str, Any]:
+        ids = [x for x in (file_ids or []) if x]
+        if not ids:
+            return {"ok": False}
+
+        def _run() -> None:
+            self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang khôi phục {len(ids)} mục..."})
+            err_msg = ""
+            for idx, fid in enumerate(ids, 1):
+                try:
+                    self._explorer.restore_item(fid)
+                    if len(ids) > 1:
+                        self._emit_to_ui(
+                            "explorer_op",
+                            {"busy": True, "message": f"Đang khôi phục {idx}/{len(ids)} mục..."},
+                        )
+                except Exception as exc:
+                    err_msg = str(exc)
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+            )
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "async": True}
+
+    def explorer_delete_permanent_many(self, file_ids: list[str]) -> dict[str, Any]:
+        ids = [x for x in (file_ids or []) if x]
+        if not ids:
+            return {"ok": False}
+
+        def _run() -> None:
+            self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang xoá vĩnh viễn {len(ids)} mục..."})
+            err_msg = ""
+            for idx, fid in enumerate(ids, 1):
+                try:
+                    self._explorer.delete_permanently(fid)
+                    if len(ids) > 1:
+                        self._emit_to_ui(
+                            "explorer_op",
+                            {"busy": True, "message": f"Đang xoá vĩnh viễn {idx}/{len(ids)} mục..."},
+                        )
+                except Exception as exc:
+                    err_msg = str(exc)
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+            )
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "async": True}
+
+    def explorer_empty_trash(self) -> dict[str, Any]:
+        def _run() -> None:
+            self._emit_to_ui("explorer_op", {"busy": True, "message": "Đang dọn sạch thùng rác..."})
+            err_msg = ""
+            try:
+                self._explorer.empty_trash()
+            except Exception as exc:
+                err_msg = str(exc)
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+            )
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "async": True}
+
     def upload_pick_files(self, folder_id: str, folder_name: str) -> dict[str, Any]:
         if not self._window:
             return {"ok": False}
+        if (folder_id or "root") in VIRTUAL_ROOTS:
+            return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (ví dụ trong Drive của tôi hoặc Shared Drive) trước khi tải lên."}
         result = self._window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True)
         if not result:
             return {"ok": False}
@@ -515,6 +601,8 @@ class AppBridge:
     def upload_pick_folder(self, folder_id: str, folder_name: str) -> dict[str, Any]:
         if not self._window:
             return {"ok": False}
+        if (folder_id or "root") in VIRTUAL_ROOTS:
+            return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (ví dụ trong Drive của tôi hoặc Shared Drive) trước khi tải lên."}
         result = self._window.create_file_dialog(webview.FOLDER_DIALOG)
         if not result:
             return {"ok": False}
@@ -694,6 +782,14 @@ def main() -> None:
             window.dom.document.events.drop += DOMEventHandler(on_drop, True, True)
         except Exception:
             pass
+
+        def _bg_update_check() -> None:
+            time.sleep(2.5)
+            info = check_for_updates(APP_VERSION)
+            if info.get("has_update"):
+                bridge._emit_to_ui("update_available", info)
+
+        threading.Thread(target=_bg_update_check, daemon=True).start()
 
     window.events.loaded += on_loaded
     window.events.resized += on_resized

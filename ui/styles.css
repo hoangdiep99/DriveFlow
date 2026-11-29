@@ -1352,6 +1352,33 @@ body {
   border-color: rgba(125, 211, 252, 0.5);
 }
 
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(99, 102, 241, 0.24) 0%, rgba(56, 189, 248, 0.18) 100%);
+  border: 1px solid rgba(125, 211, 252, 0.38);
+  font-size: 13px;
+  font-weight: 600;
+  color: #e0f2fe;
+  flex-shrink: 0;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tree-section-sep {
+  height: 1px;
+  background: var(--card-border);
+  margin: 6px 4px;
+}
+
 .exp-op-banner {
   position: absolute;
   bottom: 10px;

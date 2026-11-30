@@ -582,17 +582,37 @@ class AppBridge:
                     {"stage": "downloading", "percent": 0, "downloaded": 0, "total": 0, "version": version},
                 )
 
-                speed_state = [time.monotonic(), 0, 0.0]
+                speed_state = [time.monotonic(), 0, 0.0, time.monotonic()]
+                status_msg = [""]
+
+                def _on_status(msg: str) -> None:
+                    status_msg[0] = msg
+                    if "chuyển" in msg.lower() or "kiểm tra" in msg.lower():
+                        self._emit_to_ui(
+                            "update_progress",
+                            {"stage": "switching", "message": msg, "version": version},
+                        )
 
                 def _on_prog(done: int, total: int) -> None:
                     now = time.monotonic()
-                    dt = now - speed_state[0]
-                    delta = max(0, done - speed_state[1])
-                    if dt >= 0.4 and delta > 0:
-                        inst = delta / dt
-                        speed_state[2] = inst if speed_state[2] <= 0 else (0.4 * inst + 0.6 * speed_state[2])
+                    if done < speed_state[1]:
                         speed_state[0] = now
                         speed_state[1] = done
+                        speed_state[2] = 0.0
+                        speed_state[3] = now
+                    dt = now - speed_state[0]
+                    delta = max(0, done - speed_state[1])
+                    if delta > 0:
+                        speed_state[3] = now
+                        if dt >= 0.4:
+                            inst = delta / dt
+                            speed_state[2] = (
+                                inst if speed_state[2] <= 0 else (0.4 * inst + 0.6 * speed_state[2])
+                            )
+                            speed_state[0] = now
+                            speed_state[1] = done
+                    elif now - speed_state[3] >= 2.0:
+                        speed_state[2] = 0.0
                     pct = round((done / total) * 100, 1) if total > 0 else 0
                     self._emit_to_ui(
                         "update_progress",
@@ -602,6 +622,7 @@ class AppBridge:
                             "downloaded": done,
                             "total": total,
                             "speed_bps": speed_state[2],
+                            "source": status_msg[0],
                             "version": version,
                         },
                     )
@@ -611,6 +632,7 @@ class AppBridge:
                     version=version,
                     on_progress=_on_prog,
                     fallback_url=fallback_url,
+                    on_status=_on_status,
                 )
                 self._emit_to_ui(
                     "update_progress",

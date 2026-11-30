@@ -210,8 +210,13 @@ function handleUpdateProgress(prog) {
         : prog.downloaded > 0
           ? ` (${formatBytes(prog.downloaded)}${spd})`
           : "";
-    textEl.textContent = `⏳ Đang tải bản cập nhật DriveFlow${ver}... ${pct}%${sz}`;
+    const srcHint = prog.source ? ` [${prog.source.replace(/^Đang tải từ\s*/i, "").replace(/\.+$/, "")}]` : "";
+    textEl.textContent = `⏳ Đang tải bản cập nhật DriveFlow${ver}${srcHint}... ${pct}%${sz}`;
     dlBtn.textContent = `Đang tải ${pct}%...`;
+  } else if (prog.stage === "switching") {
+    dlBtn.disabled = true;
+    dlBtn.textContent = "Đang đổi nguồn...";
+    textEl.textContent = `🔄 ${prog.message || "Đang kiểm tra và chuyển nguồn tải nhanh hơn..."}`;
   } else if (prog.stage === "installing") {
     dlBtn.disabled = true;
     dlBtn.textContent = "Đang cài đặt...";

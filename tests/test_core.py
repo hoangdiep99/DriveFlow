@@ -800,3 +800,106 @@ def test_storage_cleaner_analyzes_duplicates_folders_and_categories():
     cats = {c["key"]: c for c in res["categories"]}
     assert cats["images"]["count"] == 2 and cats["images"]["bytes"] == 60000000
     assert cats["videos"]["count"] == 1 and cats["videos"]["bytes"] == 500000000
+
+
+def test_probe_candidate_sources_and_auto_switch_on_stall():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import re as _re
+    import threading
+    import time
+
+    from core.updater import _probe_candidate_sources, download_installer
+
+    big_pe = b"MZ" + bytes((i * 11 + 3) % 256 for i in range(2_400_000))
+    calls = {"stalled_get": 0, "fast_get": 0}
+
+    class MirrorHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_HEAD(self):
+            if self.path == "/missing":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if self.path == "/slow_head" or self.path == "/fast.exe":
+                time.sleep(0.12)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(big_pe)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+
+        def do_GET(self):
+            rng = self.headers.get("Range", "")
+            m = _re.match(r"bytes=(\d+)-(\d*)", rng)
+            start = int(m.group(1)) if m else 0
+            end = int(m.group(2)) if (m and m.group(2)) else len(big_pe) - 1
+            body = big_pe[start : end + 1]
+
+            if self.path == "/stalled.exe":
+                calls["stalled_get"] += 1
+                self.send_response(206 if m else 200)
+                if m:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(big_pe)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    # Send partial bytes then freeze connection to simulate hung CDN stream
+                    self.wfile.write(body[: min(4096, len(body))])
+                    self.wfile.flush()
+                    time.sleep(4.0)
+                except Exception:
+                    pass
+                return
+
+            if self.path == "/fast.exe":
+                calls["fast_get"] += 1
+                self.send_response(206 if m else 200)
+                if m:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(big_pe)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except Exception:
+                    pass
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MirrorHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        ranked = _probe_candidate_sources(
+            [
+                f"http://127.0.0.1:{port}/missing",
+                f"http://127.0.0.1:{port}/slow_head",
+                f"http://127.0.0.1:{port}/stalled.exe",
+            ]
+        )
+        assert all("/missing" not in r["url"] for r in ranked)
+        assert ranked[0]["url"].endswith("/stalled.exe")
+
+        statuses: list[str] = []
+        started = time.monotonic()
+        dl = download_installer(
+            f"http://127.0.0.1:{port}/stalled.exe",
+            version="2.6.3-stall",
+            fallback_url=f"http://127.0.0.1:{port}/fast.exe",
+            streams=4,
+            on_status=statuses.append,
+            stall_timeout=0.5,
+        )
+        elapsed = time.monotonic() - started
+        assert dl.read_bytes() == big_pe
+        dl.unlink(missing_ok=True)
+        assert calls["stalled_get"] >= 1
+        assert calls["fast_get"] == 4
+        assert elapsed < 3.5
+        assert any("chững" in s.lower() or "chuyển" in s.lower() for s in statuses)
+    finally:
+        srv.shutdown()
+        srv.server_close()

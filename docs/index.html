@@ -67,12 +67,33 @@
     .nav-links {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
       gap: 18px;
       font-size: 14px;
       color: var(--muted);
     }
 
     .nav-links a:hover { color: #fff; }
+
+    .nav-support {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 13px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #e0f2fe !important;
+      font-weight: 600;
+      font-size: 13px;
+      transition: background 0.15s, border-color 0.15s, transform 0.15s;
+    }
+
+    .nav-support:hover {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: rgba(125, 211, 252, 0.65);
+      transform: translateY(-1px);
+    }
 
     /* Hero */
     .hero {

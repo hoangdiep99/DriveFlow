@@ -1,7 +1,8 @@
 # Hướng dẫn sử dụng nhanh DriveFlow
 
 **Trang tải chính thức (Windows & macOS — miễn phí 100%):**  
-https://hoangdiep99.github.io/DriveFlow/
+https://hoangdiep99.github.io/DriveFlow/  
+**Liên hệ hỗ trợ (Facebook):** https://www.facebook.com/HoangdiepLN
 
 ---
 

@@ -1043,3 +1043,68 @@ def test_check_for_updates_r2_fast_and_github_fallback(monkeypatch):
     assert fb["has_update"] is True
     assert fb["latest_version"] == "2.6.6"
     assert len(seen_urls) == 2
+
+
+def test_download_job_files_status_and_preview_counts(tmp_path: Path, monkeypatch):
+    import core.downloader as dl_mod
+    from core.downloader import DownloadJob, DownloadManager, FileTask
+    from core.drive_auth import DriveAuthManager
+    from core.drive_parser import parse_single_link
+
+    monkeypatch.setattr(dl_mod, "get_config_dir", lambda: tmp_path)
+    mgr = DownloadManager(auth=DriveAuthManager(), on_event=lambda *_: None, get_api_key=lambda: "fake-key")
+    t1 = FileTask(file_id="id1", name="a.NEF", mime_type="image/x-nikon-nef", size=1000, local_dir=tmp_path, relative_path="Sub/a.NEF", reported_bytes=1000, status="done")
+    t2 = FileTask(file_id="id2", name="b.MP4", mime_type="video/mp4", size=5000, local_dir=tmp_path, relative_path="Sub/b.MP4", reported_bytes=2000, status="downloading")
+    t3 = FileTask(file_id="id3", name="c.JPG", mime_type="image/jpeg", size=500, local_dir=tmp_path, relative_path="c.JPG", status="error", error_message="Timeout")
+
+    tgt1 = parse_single_link("https://drive.google.com/drive/folders/1AbCdeFgHiJkLmNoPqRsTuVwXyZ01")
+    tgt2 = parse_single_link("https://drive.google.com/drive/folders/1AbCdeFgHiJkLmNoPqRsTuVwXyZ02")
+    assert tgt1 is not None and tgt2 is not None
+
+    job = DownloadJob(
+        job_id="job_ui_1",
+        target=tgt1,
+        dest_root=str(tmp_path),
+        status="downloading",
+        title="Job 10h",
+        output_path=str(tmp_path),
+        tasks=[t1, t2, t3],
+    )
+    mgr._jobs["job_ui_1"] = job
+
+    res = mgr.get_job_files("job_ui_1")
+    assert res["ok"] is True
+    assert res["counts"]["all"] == 3
+    assert res["counts"]["done"] == 1
+    assert res["counts"]["downloading"] == 1
+    assert res["counts"]["error"] == 1
+    assert res["files"][1]["downloaded"] == 2000
+
+    # Fallback disk inspection for historical job without in-memory tasks
+    hist_dir = tmp_path / "OldFolder"
+    hist_dir.mkdir()
+    (hist_dir / "photo.jpg").write_bytes(b"123456")
+    (hist_dir / "temp.part").write_bytes(b"partial")
+    hist_job = DownloadJob(
+        job_id="job_hist_1",
+        target=tgt2,
+        dest_root=str(tmp_path),
+        status="done",
+        title="OldFolder",
+        output_path=str(hist_dir),
+    )
+    mgr._jobs["job_hist_1"] = hist_job
+    hres = mgr.get_job_files("job_hist_1")
+    assert hres["ok"] is True
+    assert hres["counts"]["all"] == 1
+    assert hres["files"][0]["name"] == "photo.jpg"
+
+    # scan_preview extension byte totals and folder count
+    mgr.get_api_key = lambda: "fake-key"
+    mgr._scan_via_api = lambda *args, **kwargs: [t1, t2, t3]  # type: ignore[method-assign]
+    prev = mgr.scan_preview(job.target, str(tmp_path))
+    assert prev["total_files"] == 3
+    assert prev["total_folders"] == 1
+    assert prev["total_bytes"] == 6500
+    assert prev["ext_bytes"][".nef"] == 1000
+    assert prev["ext_bytes"][".mp4"] == 5000

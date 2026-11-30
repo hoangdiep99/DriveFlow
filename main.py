@@ -279,32 +279,100 @@ class AppBridge:
         if not targets:
             return {"ok": False, "error": "Không tìm thấy link Google Drive hợp lệ."}
         dest = self._settings.get("download_dir") or ""
+        export_docs = bool(self._settings.get("export_google_docs", True))
         try:
-            preview = self._manager.scan_preview(
-                targets[0],
-                dest_root=dest,
-                export_google_docs=bool(self._settings.get("export_google_docs", True)),
-            )
-            return {"ok": True, "preview": preview}
+            scans = [
+                self._manager.scan_preview(t, dest_root=dest, export_google_docs=export_docs)
+                for t in targets
+            ]
+            if len(scans) == 1:
+                p = scans[0]
+                p["raw_text"] = raw_text
+                p["dest_root"] = dest
+                p["sources"] = [
+                    {
+                        "title": p.get("title", ""),
+                        "url": p.get("url", ""),
+                        "total_files": p.get("total_files", 0),
+                        "total_folders": p.get("total_folders", 0),
+                        "total_bytes": p.get("total_bytes", 0),
+                    }
+                ]
+                return {"ok": True, "preview": p}
+
+            merged_ext: dict[str, int] = {}
+            merged_ext_bytes: dict[str, int] = {}
+            merged_files: list[dict[str, Any]] = []
+            sources = []
+            total_files = 0
+            total_folders = 0
+            total_bytes = 0
+            for s in scans:
+                srcs_title = s.get("title", "")
+                sources.append(
+                    {
+                        "title": srcs_title,
+                        "url": s.get("url", ""),
+                        "total_files": s.get("total_files", 0),
+                        "total_folders": s.get("total_folders", 0),
+                        "total_bytes": s.get("total_bytes", 0),
+                    }
+                )
+                total_files += int(s.get("total_files", 0))
+                total_folders += int(s.get("total_folders", 0))
+                total_bytes += int(s.get("total_bytes", 0))
+                for ext, cnt in (s.get("extensions") or {}).items():
+                    merged_ext[ext] = merged_ext.get(ext, 0) + cnt
+                for ext, b in (s.get("ext_bytes") or {}).items():
+                    merged_ext_bytes[ext] = merged_ext_bytes.get(ext, 0) + b
+                for f in s.get("files") or []:
+                    merged_files.append(
+                        {**f, "rel": f"{srcs_title}/{f.get('rel', f.get('name', ''))}"}
+                    )
+
+            return {
+                "ok": True,
+                "preview": {
+                    "title": f"{len(scans)} link Google Drive",
+                    "url": raw_text,
+                    "raw_text": raw_text,
+                    "dest_root": dest,
+                    "sources": sources,
+                    "total_files": total_files,
+                    "total_folders": total_folders,
+                    "total_bytes": total_bytes,
+                    "extensions": merged_ext,
+                    "ext_bytes": merged_ext_bytes,
+                    "files": merged_files,
+                },
+            }
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def enqueue_filtered(self, url: str, selected_ids: list[str]) -> dict[str, Any]:
-        target = parse_single_link(url)
-        if not target:
+    def enqueue_filtered(self, url: str, selected_ids: list[str] | None = None) -> dict[str, Any]:
+        targets = parse_links(url)
+        if not targets:
+            single = parse_single_link(url)
+            targets = [single] if single else []
+        if not targets:
             return {"ok": False, "error": "Link không hợp lệ."}
         dest = self._settings.get("download_dir") or ""
+        if not dest:
+            return {"ok": False, "error": "Vui lòng chọn thư mục lưu trước khi tải."}
         self._manager.enqueue(
-            targets=[target],
+            targets=targets,
             dest_root=dest,
             speed_mode=self._settings.get("speed_mode", "auto"),
             duplicate_mode=self._settings.get("duplicate_mode", "rename"),
             export_google_docs=bool(self._settings.get("export_google_docs", True)),
             verify_md5=bool(self._settings.get("verify_md5", True)),
             notify_on_done=bool(self._settings.get("notify_on_done", True)),
-            selected_ids=set(selected_ids),
+            selected_ids=set(selected_ids) if selected_ids is not None else None,
         )
-        return {"ok": True}
+        return {"ok": True, "count": len(targets)}
+
+    def get_job_files(self, job_id: str) -> dict[str, Any]:
+        return self._manager.get_job_files(job_id)
 
     def pause_job(self, job_id: str) -> bool:
         return self._manager.pause_job(job_id)
@@ -324,9 +392,14 @@ class AppBridge:
     def clear_completed(self) -> None:
         self._manager.clear_completed()
 
-    def open_folder(self, path: str) -> None:
-        target = Path(path)
+    def open_folder(self, path: str = "") -> None:
+        raw = (path or "").strip() or (self._settings.get("download_dir") or "")
+        if not raw:
+            return
+        target = Path(raw)
         if target.is_file():
+            target = target.parent
+        while not target.exists() and target.parent != target:
             target = target.parent
         if not target.exists():
             return

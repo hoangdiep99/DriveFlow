@@ -96,6 +96,8 @@ class FileTask:
     local_path: Optional[Path] = None
     is_duplicate_renamed: bool = False
     reported_bytes: int = 0
+    status: str = "pending"  # pending | downloading | done | skipped | error | paused | cancelled
+    error_message: str = ""
 
 
 @dataclass
@@ -124,6 +126,7 @@ class DownloadJob:
     error_message: str = ""
     created_at: float = field(default_factory=time.time)
     selected_ids: Optional[set[str]] = None
+    tasks: list[FileTask] = field(default_factory=list, repr=False)
     failed_tasks: list[FileTask] = field(default_factory=list, repr=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -444,17 +447,23 @@ class DownloadManager:
             tasks = self._scan_via_public(dummy_job, emit=False)
 
         ext_counts: dict[str, int] = {}
+        ext_bytes: dict[str, int] = {}
+        folder_set: set[str] = set()
         files_out: list[dict[str, Any]] = []
         total_bytes = 0
         for t in tasks:
             ext = os.path.splitext(t.name)[1].lower() or (t.export_ext or "khác")
             ext_counts[ext] = ext_counts.get(ext, 0) + 1
+            ext_bytes[ext] = ext_bytes.get(ext, 0) + t.size
+            rel = t.relative_path or t.name
+            if "/" in rel:
+                folder_set.add(rel.rsplit("/", 1)[0])
             total_bytes += t.size
             files_out.append(
                 {
                     "id": t.file_id,
                     "name": t.name,
-                    "rel": t.relative_path or t.name,
+                    "rel": rel,
                     "ext": ext,
                     "size": t.size,
                 }
@@ -464,8 +473,10 @@ class DownloadManager:
             "title": dummy_job.title or target.item_id,
             "url": target.original_url,
             "total_files": len(tasks),
+            "total_folders": len(folder_set),
             "total_bytes": total_bytes,
             "extensions": ext_counts,
+            "ext_bytes": ext_bytes,
             "files": files_out,
         }
 
@@ -513,6 +524,9 @@ class DownloadManager:
             job.status = "paused"
             job.speed_bps = 0.0
             job.eta_sec = 0.0
+            for t in job.tasks:
+                if t.status in ("pending", "downloading"):
+                    t.status = "paused"
             self._log("warn", f"Đã tạm dừng (giữ file .part): {job.title}")
         self._emit_jobs()
         return True
@@ -558,6 +572,9 @@ class DownloadManager:
                 job.status = "cancelled"
                 job.speed_bps = 0.0
                 job.eta_sec = 0.0
+                for t in job.tasks:
+                    if t.status in ("pending", "downloading", "paused"):
+                        t.status = "cancelled"
                 self._log("warn", f"Huỷ tức thì: {job.title or job.target.item_id}")
         self._emit_jobs()
         return True
@@ -589,6 +606,110 @@ class DownloadManager:
         with self._lock:
             return [self._jobs[jid].to_dict() for jid in self._job_order if jid in self._jobs]
 
+    def get_job_files(self, job_id: str) -> dict[str, Any]:
+        """Return per-file download status list for an active or historical job."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return {"ok": False, "error": "Không tìm thấy mục tải."}
+            out_path = job.output_path or job.dest_root
+            job_status = job.status
+            tasks_snap = list(job.tasks)
+
+        files_out: list[dict[str, Any]] = []
+        counts = {"all": 0, "downloading": 0, "done": 0, "pending": 0, "skipped": 0, "error": 0}
+
+        if tasks_snap:
+            for idx, t in enumerate(tasks_snap):
+                st = t.status
+                counts["all"] += 1
+                if st == "downloading":
+                    counts["downloading"] += 1
+                elif st == "done":
+                    counts["done"] += 1
+                elif st == "skipped":
+                    counts["skipped"] += 1
+                elif st == "error":
+                    counts["error"] += 1
+                else:
+                    counts["pending"] += 1
+
+                done_b = min(t.size, t.reported_bytes) if t.size > 0 else t.reported_bytes
+                if st in ("done", "skipped") and t.size > 0:
+                    done_b = t.size
+                files_out.append(
+                    {
+                        "id": t.file_id or f"f_{idx}",
+                        "name": t.name,
+                        "rel": t.relative_path or t.name,
+                        "size": t.size,
+                        "downloaded": max(0, done_b),
+                        "status": st,
+                        "error": t.error_message,
+                        "local_path": str(t.local_path) if t.local_path else "",
+                    }
+                )
+        elif out_path:
+            # Fallback for jobs restored from upload/download history JSON
+            p = Path(out_path)
+            if p.is_file():
+                sz = p.stat().st_size
+                files_out.append(
+                    {
+                        "id": "disk_0",
+                        "name": p.name,
+                        "rel": p.name,
+                        "size": sz,
+                        "downloaded": sz,
+                        "status": "done",
+                        "error": "",
+                        "local_path": str(p),
+                    }
+                )
+                counts["all"] = 1
+                counts["done"] = 1
+            elif p.is_dir():
+                for root_dir, _, filenames in os.walk(p):
+                    for fn in sorted(filenames):
+                        if fn.endswith((".part", ".part.meta", ".part.meta.tmp")):
+                            continue
+                        fp = Path(root_dir) / fn
+                        try:
+                            sz = fp.stat().st_size
+                        except Exception:
+                            sz = 0
+                        try:
+                            rel = str(fp.relative_to(p)).replace("\\", "/")
+                        except Exception:
+                            rel = fn
+                        files_out.append(
+                            {
+                                "id": f"disk_{len(files_out)}",
+                                "name": fn,
+                                "rel": rel,
+                                "size": sz,
+                                "downloaded": sz,
+                                "status": "done",
+                                "error": "",
+                                "local_path": str(fp),
+                            }
+                        )
+                        counts["all"] += 1
+                        counts["done"] += 1
+                        if len(files_out) >= 3000:
+                            break
+                    if len(files_out) >= 3000:
+                        break
+
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "status": job_status,
+            "output_path": out_path,
+            "counts": counts,
+            "files": files_out,
+        }
+
     def _run_loop(self) -> None:
         while True:
             job_id, retry_only = self._queue.get()
@@ -618,6 +739,9 @@ class DownloadManager:
 
         if retry_only and job.failed_tasks:
             final_tasks = list(job.failed_tasks)
+            for t in final_tasks:
+                t.status = "pending"
+                t.error_message = ""
             job.failed_tasks = []
             job.failed_files = 0
         else:
@@ -657,6 +781,7 @@ class DownloadManager:
                 return
 
             used_names: dict[Path, set[str]] = {}
+            all_tasks: list[FileTask] = []
             final_tasks = []
             dup_count = 0
             skipped_sync = 0
@@ -672,6 +797,9 @@ class DownloadManager:
                 )
                 if resolved is None:
                     skipped_sync += 1
+                    task.status = "skipped"
+                    task.local_path = task.local_dir / fname
+                    all_tasks.append(task)
                     continue
 
                 # Smart Sync: skip if local file exists & matches size/MD5
@@ -682,13 +810,22 @@ class DownloadManager:
                         ):
                             skipped_sync += 1
                             already_bytes += task.size
+                            task.status = "skipped"
+                            task.local_path = resolved
+                            task.reported_bytes = task.size
+                            all_tasks.append(task)
                             continue
 
                 if was_renamed:
                     dup_count += 1
                 task.local_path = resolved
                 task.is_duplicate_renamed = was_renamed
+                task.status = "pending"
                 final_tasks.append(task)
+                all_tasks.append(task)
+
+            with self._lock:
+                job.tasks = all_tasks
 
             job.total_files = len(final_tasks) + skipped_sync
             job.skipped_files = skipped_sync
@@ -781,11 +918,20 @@ class DownloadManager:
                 with progress_lock:
                     if ok:
                         job.completed_files += 1
+                        task.status = "done"
+                        task.error_message = ""
                     else:
-                        job.failed_files += 1
-                        job.failed_tasks.append(task)
-                        if err:
-                            self._log("error", err)
+                        if job.cancel_event.is_set():
+                            task.status = "cancelled"
+                        elif job.pause_event.is_set():
+                            task.status = "paused"
+                        else:
+                            task.status = "error"
+                            task.error_message = err or f"Lỗi tải '{task.name}'"
+                            job.failed_files += 1
+                            job.failed_tasks.append(task)
+                            if err:
+                                self._log("error", err)
                     job.elapsed_sec = prev_elapsed + (time.time() - start_time)
 
         job.speed_bps = 0.0
@@ -1364,6 +1510,14 @@ class DownloadManager:
         stream_count: int = 1,
     ) -> tuple[bool, str]:
         assert task.local_path is not None
+        if job.cancel_event.is_set():
+            task.status = "cancelled"
+            return False, ""
+        if job.pause_event.is_set():
+            task.status = "paused"
+            return False, ""
+        task.status = "downloading"
+        task.error_message = ""
         part_path = task.local_path.with_name(task.local_path.name + ".part")
         sess = self._get_http_session()
 

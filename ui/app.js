@@ -39,6 +39,13 @@ let lastAuthEmail = "";
 let lastUploadDoneCount = 0;
 let lastJobsSig = "";
 let lastUploadJobsSig = "";
+let latestJobsMap = {};
+let expandedJobIds = new Set();
+let jobDrawerState = {};
+let previewSearchQuery = "";
+let previewLimit = 300;
+let previewPendingText = "";
+let previewScanSeq = 0;
 let expTreeLoaded = false;
 let isExpTrashView = false;
 let pendingUpdateInfo = null;
@@ -326,11 +333,17 @@ function renderJobs(jobs) {
 
   if (!jobs.length) {
     lastJobsSig = "";
+    latestJobsMap = {};
     list.innerHTML = "";
     list.appendChild(empty);
     empty.classList.remove("hidden");
     return;
   }
+
+  latestJobsMap = {};
+  jobs.forEach((j) => {
+    latestJobsMap[j.job_id] = j;
+  });
 
   const sig = jobs.map((j) => `${j.job_id}:${j.status}:${j.can_retry_failed ? 1 : 0}`).join("|");
   if (sig === lastJobsSig) {
@@ -349,6 +362,9 @@ function renderJobs(jobs) {
       }
       const fillEl = card.querySelector(".progress-fill");
       if (fillEl) fillEl.style.width = `${job.percent}%`;
+      if (expandedJobIds.has(job.job_id)) {
+        refreshJobDrawer(job.job_id, false);
+      }
     });
     return;
   }
@@ -358,6 +374,7 @@ function renderJobs(jobs) {
     .map((job) => {
       const isRunning = ["queued", "scanning", "downloading"].includes(job.status);
       const isPaused = job.status === "paused";
+      const isExp = expandedJobIds.has(job.job_id);
 
       let iconClass = "active";
       let iconChar = "↻";
@@ -380,40 +397,225 @@ function renderJobs(jobs) {
           ? `<div class="progress-track"><div class="progress-fill" style="width:${job.percent}%"></div></div>`
           : "";
 
+      const openFolderBtn = `<button class="icon-action-btn" title="Mở thư mục lưu để kiểm tra file" onclick="event.stopPropagation(); openJobFolder('${job.job_id}')">📁</button>`;
       let actions = "";
       if (isRunning) {
         actions = `
-          <button class="btn-pause" onclick="pauseJob('${job.job_id}')">Tạm dừng</button>
-          <button class="btn-cancel" onclick="cancelJob('${job.job_id}')">Huỷ tức thì</button>
+          ${openFolderBtn}
+          <button class="btn-pause" onclick="event.stopPropagation(); pauseJob('${job.job_id}')">Tạm dừng</button>
+          <button class="btn-cancel" onclick="event.stopPropagation(); cancelJob('${job.job_id}')">Huỷ tức thì</button>
         `;
       } else if (isPaused) {
         actions = `
-          <button class="btn-resume" onclick="resumeJob('${job.job_id}')">Tiếp tục</button>
-          <button class="btn-cancel" onclick="cancelJob('${job.job_id}')">Huỷ</button>
+          ${openFolderBtn}
+          <button class="btn-resume" onclick="event.stopPropagation(); resumeJob('${job.job_id}')">Tiếp tục</button>
+          <button class="btn-cancel" onclick="event.stopPropagation(); cancelJob('${job.job_id}')">Huỷ</button>
         `;
       } else {
         const retryLabel = job.failed_files > 0 ? "Tải lại lỗi" : "Thử lại";
         actions = `
-          ${job.can_retry_failed ? `<button class="btn-resume" onclick="retryFailed('${job.job_id}')">${retryLabel}</button>` : ""}
-          ${job.status === "done" ? `<button class="icon-action-btn" title="Mở thư mục" onclick="openFolder('${escapeHtml(job.output_path).replace(/\\/g, "\\\\")}')">📁</button>` : ""}
-          <button class="icon-action-btn" title="Xoá khỏi danh sách" onclick="removeJob('${job.job_id}')">×</button>
+          ${job.can_retry_failed ? `<button class="btn-resume" onclick="event.stopPropagation(); retryFailed('${job.job_id}')">${retryLabel}</button>` : ""}
+          ${openFolderBtn}
+          <button class="icon-action-btn" title="Xoá khỏi danh sách" onclick="event.stopPropagation(); removeJob('${job.job_id}')">×</button>
         `;
       }
 
       return `
-        <div class="job-item" data-job-id="${job.job_id}">
-          <div class="job-status-icon ${iconClass}">${iconChar}</div>
-          <div class="job-info">
-            <div class="job-title">${escapeHtml(job.title)}</div>
-            ${metaHtml}
-            ${progressBar}
+        <div class="job-item ${isExp ? "expanded" : ""}" data-job-id="${job.job_id}">
+          <div class="job-item-head" onclick="toggleJobExpand('${job.job_id}')" title="Bấm để xem danh sách file và tình trạng tải">
+            <span class="job-chevron">▶</span>
+            <div class="job-status-icon ${iconClass}">${iconChar}</div>
+            <div class="job-info">
+              <div class="job-title">${escapeHtml(job.title)}</div>
+              ${metaHtml}
+              ${progressBar}
+            </div>
+            <div class="job-actions">${actions}</div>
           </div>
-          <div class="job-actions">${actions}</div>
+          <div class="job-files-drawer ${isExp ? "" : "hidden"}" id="drawer-${job.job_id}"></div>
         </div>
       `;
     })
     .join("");
+
+  jobs.forEach((job) => {
+    if (expandedJobIds.has(job.job_id)) {
+      refreshJobDrawer(job.job_id, true);
+    }
+  });
 }
+
+function getJobFileBadge(st) {
+  switch (st) {
+    case "done":
+      return { cls: "done", label: "✓ Xong" };
+    case "downloading":
+      return { cls: "downloading", label: "↻ Đang tải" };
+    case "skipped":
+      return { cls: "skipped", label: "⏭ Đã có" };
+    case "error":
+      return { cls: "error", label: "✕ Lỗi" };
+    case "paused":
+      return { cls: "paused", label: "❚❚ Tạm dừng" };
+    case "cancelled":
+      return { cls: "error", label: "! Đã huỷ" };
+    default:
+      return { cls: "pending", label: "⏳ Đang chờ" };
+  }
+}
+
+function renderJobDrawerContents(jobId) {
+  const drawer = document.getElementById(`drawer-${jobId}`);
+  const st = jobDrawerState[jobId];
+  if (!drawer || !st || !st.data) return;
+
+  const data = st.data;
+  const c = data.counts || {};
+  const filterDefs = [
+    ["all", `Tất cả (${(c.all || 0).toLocaleString("vi-VN")})`],
+    ["downloading", `Đang tải (${(c.downloading || 0).toLocaleString("vi-VN")})`],
+    ["pending", `Chờ (${(c.pending || 0).toLocaleString("vi-VN")})`],
+    ["done", `Xong (${(c.done || 0).toLocaleString("vi-VN")})`],
+    ["skipped", `Đã có (${(c.skipped || 0).toLocaleString("vi-VN")})`],
+    ["error", `Lỗi (${(c.error || 0).toLocaleString("vi-VN")})`],
+  ];
+
+  // Build drawer skeleton once so search input preserves focus while refreshing live progress
+  if (!drawer.querySelector(".job-drawer-bar")) {
+    drawer.innerHTML = `
+      <div class="job-drawer-bar">
+        <div class="job-drawer-filters"></div>
+        <div class="job-drawer-tools">
+          <input type="text" class="job-drawer-search" placeholder="Tìm file..." value="${escapeHtml(st.query || "")}" />
+          <button class="btn-mini" onclick="openJobFolder('${jobId}')">📂 Mở thư mục</button>
+        </div>
+      </div>
+      <div class="job-files-scroll"></div>
+    `;
+    const searchEl = drawer.querySelector(".job-drawer-search");
+    searchEl.addEventListener("input", () => {
+      st.query = searchEl.value.trim().toLowerCase();
+      st.limit = 150;
+      renderJobDrawerContents(jobId);
+    });
+  }
+
+  const filtersWrap = drawer.querySelector(".job-drawer-filters");
+  filtersWrap.innerHTML = filterDefs
+    .filter(([key]) => key === "all" || (c[key] || 0) > 0)
+    .map(
+      ([key, label]) =>
+        `<button class="job-filter-chip ${st.filter === key ? "active" : ""}" data-filter="${key}">${label}</button>`
+    )
+    .join("");
+  filtersWrap.querySelectorAll(".job-filter-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      st.filter = btn.dataset.filter || "all";
+      st.limit = 150;
+      renderJobDrawerContents(jobId);
+    });
+  });
+
+  const scrollEl = drawer.querySelector(".job-files-scroll");
+  const prevTop = scrollEl.scrollTop;
+  let files = data.files || [];
+  if (st.filter && st.filter !== "all") {
+    files = files.filter((f) => {
+      if (st.filter === "pending") return !["downloading", "done", "skipped", "error"].includes(f.status);
+      return f.status === st.filter;
+    });
+  }
+  if (st.query) {
+    files = files.filter((f) => (f.rel || f.name || "").toLowerCase().includes(st.query));
+  }
+
+  if (!files.length) {
+    const emptyMsg =
+      data.status === "scanning"
+        ? "Đang quét danh sách file trên Google Drive..."
+        : "Không có file nào khớp bộ lọc hiện tại.";
+    scrollEl.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:8px 4px;">${emptyMsg}</div>`;
+    return;
+  }
+
+  const slice = files.slice(0, st.limit || 150);
+  let rowsHtml = slice
+    .map((f) => {
+      const badge = getJobFileBadge(f.status);
+      let badgeLabel = badge.label;
+      let sizeStr = f.size > 0 ? formatBytes(f.size) : "—";
+      if (f.status === "downloading" && f.size > 0) {
+        const pct = Math.min(100, Math.round(((f.downloaded || 0) / f.size) * 100));
+        badgeLabel = `↻ ${pct}%`;
+        sizeStr = `${formatBytes(f.downloaded || 0)} / ${formatBytes(f.size)}`;
+      }
+      return `
+        <div class="job-file-row" title="${escapeHtml(f.error || f.rel || f.name)}">
+          <span class="job-file-badge ${badge.cls}">${badgeLabel}</span>
+          <span class="job-file-rel">${escapeHtml(f.rel || f.name)}</span>
+          <span class="job-file-size">${sizeStr}</span>
+        </div>
+      `;
+    })
+    .join("");
+
+  if (files.length > slice.length) {
+    const rem = files.length - slice.length;
+    rowsHtml += `<button class="btn-mini" style="align-self:center;margin-top:4px;" onclick="loadMoreJobFiles('${jobId}')">Hiện thêm (${rem.toLocaleString("vi-VN")} file nữa)</button>`;
+  }
+
+  scrollEl.innerHTML = rowsHtml;
+  scrollEl.scrollTop = prevTop;
+}
+
+async function refreshJobDrawer(jobId, force = false) {
+  if (!expandedJobIds.has(jobId)) return;
+  if (!jobDrawerState[jobId]) {
+    jobDrawerState[jobId] = { filter: "all", query: "", limit: 150, data: null, lastFetchAt: 0 };
+  }
+  const st = jobDrawerState[jobId];
+  const now = Date.now();
+  if (!force && now - st.lastFetchAt < 900) return;
+  st.lastFetchAt = now;
+
+  const drawer = document.getElementById(`drawer-${jobId}`);
+  if (drawer && !st.data) {
+    drawer.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:4px 2px;">Đang tải danh sách file...</div>`;
+  }
+  try {
+    const res = await window.pywebview.api.get_job_files(jobId);
+    if (res && res.ok && expandedJobIds.has(jobId)) {
+      st.data = res;
+      renderJobDrawerContents(jobId);
+    }
+  } catch (_) {}
+}
+
+window.toggleJobExpand = (jobId) => {
+  const card = document.querySelector(`.job-item[data-job-id="${jobId}"]`);
+  const drawer = document.getElementById(`drawer-${jobId}`);
+  if (expandedJobIds.has(jobId)) {
+    expandedJobIds.delete(jobId);
+    if (card) card.classList.remove("expanded");
+    if (drawer) drawer.classList.add("hidden");
+  } else {
+    expandedJobIds.add(jobId);
+    if (card) card.classList.add("expanded");
+    if (drawer) drawer.classList.remove("hidden");
+    refreshJobDrawer(jobId, true);
+  }
+};
+
+window.loadMoreJobFiles = (jobId) => {
+  if (!jobDrawerState[jobId]) return;
+  jobDrawerState[jobId].limit = (jobDrawerState[jobId].limit || 150) + 200;
+  renderJobDrawerContents(jobId);
+};
+
+window.openJobFolder = async (jobId) => {
+  const path = latestJobsMap[jobId]?.output_path || currentSettings.download_dir || "";
+  await window.pywebview.api.open_folder(path);
+};
 
 function renderRecentDirs(dirs, activeDir) {
   const sel = $("recentDirsSelect");
@@ -442,13 +644,12 @@ function appendLog(entry) {
   renderLogs();
 }
 
-async function addLinks() {
-  const input = $("linkInput");
-  const text = input.value.trim();
-  if (!text) return;
-  const res = await window.pywebview.api.add_links(text);
+async function addLinksDirect(text) {
+  const clean = (text || "").trim();
+  if (!clean) return;
+  const res = await window.pywebview.api.add_links(clean);
   if (res && res.ok) {
-    input.value = "";
+    $("linkInput").value = "";
   } else if (res && res.error) {
     appendLog({ ts: new Date().toTimeString().slice(0, 8), level: "error", message: res.error });
   }
@@ -492,43 +693,102 @@ function updateClipboardWatcher(enabled) {
 async function openPreview() {
   const text = $("linkInput").value.trim();
   if (!text) return;
+  previewScanSeq += 1;
+  const mySeq = previewScanSeq;
+  previewPendingText = text;
+  previewData = null;
+  previewSearchQuery = "";
+  previewLimit = 300;
+
   $("previewModal").classList.remove("hidden");
-  $("previewTitle").textContent = "Đang quét cấu trúc Drive...";
-  $("previewSummary").textContent = "Đang lấy danh sách toàn bộ file...";
+  $("previewTitle").textContent = "Đang kiểm tra trước khi tải...";
+  $("previewSummary").textContent = "⏳ Đang quét số lượng file, thư mục con và dung lượng trên Google Drive...";
+  $("previewStatsGrid").classList.add("hidden");
+  $("previewToolsRow").classList.add("hidden");
+  $("previewSearchInput").value = "";
   $("extChips").innerHTML = "";
   $("previewList").innerHTML = "";
+  $("previewDestHint").textContent = currentSettings.download_dir
+    ? `Lưu vào: ${shortenPath(currentSettings.download_dir)}`
+    : "";
+  $("previewDirectBtn").classList.remove("hidden");
+  $("previewSelectAllBtn").disabled = true;
+  $("previewDownloadBtn").disabled = true;
+  $("previewDownloadBtn").textContent = "Đang kiểm tra...";
 
   const res = await window.pywebview.api.preview_link(text);
+  if (mySeq !== previewScanSeq || $("previewModal").classList.contains("hidden")) return;
+
   if (!res || !res.ok) {
-    $("previewSummary").textContent = res?.error || "Không thể quét link.";
+    $("previewSummary").textContent = `⚠️ ${res?.error || "Không thể quét link."}`;
+    $("previewDownloadBtn").textContent = "⬇️ Bắt đầu tải";
     return;
   }
 
   previewData = res.preview;
-  previewSelectedIds = new Set(previewData.files.map((f) => f.id));
-  $("previewTitle").textContent = `Xem trước: ${previewData.title}`;
+  previewSelectedIds = new Set((previewData.files || []).map((f) => f.id));
+  $("previewTitle").textContent = `Kiểm tra trước khi tải: ${previewData.title}`;
+  $("previewDirectBtn").classList.add("hidden");
+  $("previewSelectAllBtn").disabled = false;
+  $("previewStatsGrid").classList.remove("hidden");
+  $("previewToolsRow").classList.remove("hidden");
   renderPreviewModal();
 }
 
 function renderPreviewModal() {
   if (!previewData) return;
-  const selectedFiles = previewData.files.filter((f) => previewSelectedIds.has(f.id));
+  const allFiles = previewData.files || [];
+  const selectedFiles = allFiles.filter((f) => previewSelectedIds.has(f.id));
   const selBytes = selectedFiles.reduce((acc, f) => acc + (f.size || 0), 0);
-  $("previewSummary").textContent = `Đã chọn ${selectedFiles.length}/${previewData.total_files} file · ${formatBytes(selBytes)}`;
+  const totalFolders = previewData.total_folders || 0;
 
-  $("extChips").innerHTML = Object.entries(previewData.extensions)
+  $("previewStatsGrid").innerHTML = `
+    <div class="preview-stat-box">
+      <div class="preview-stat-val">${(previewData.total_files || allFiles.length).toLocaleString("vi-VN")}</div>
+      <div class="preview-stat-lbl">Tổng số file</div>
+    </div>
+    <div class="preview-stat-box">
+      <div class="preview-stat-val">${totalFolders.toLocaleString("vi-VN")}</div>
+      <div class="preview-stat-lbl">Thư mục con</div>
+    </div>
+    <div class="preview-stat-box">
+      <div class="preview-stat-val">${formatBytes(previewData.total_bytes || 0)}</div>
+      <div class="preview-stat-lbl">Tổng dung lượng</div>
+    </div>
+    <div class="preview-stat-box">
+      <div class="preview-stat-val" style="color:#6ce3a2;">${selectedFiles.length.toLocaleString("vi-VN")} · ${formatBytes(selBytes)}</div>
+      <div class="preview-stat-lbl">Sẽ tải về máy</div>
+    </div>
+  `;
+
+  $("previewSummary").textContent =
+    selectedFiles.length === allFiles.length
+      ? "Sẵn sàng tải toàn bộ. Bạn có thể bỏ chọn bớt định dạng hoặc file không cần trước khi bấm Bắt đầu tải."
+      : `Đang chọn ${selectedFiles.length.toLocaleString("vi-VN")}/${allFiles.length.toLocaleString("vi-VN")} file (${formatBytes(selBytes)}).`;
+
+  const dlBtn = $("previewDownloadBtn");
+  dlBtn.disabled = selectedFiles.length === 0;
+  dlBtn.textContent =
+    selectedFiles.length > 0
+      ? `⬇️ Bắt đầu tải (${selectedFiles.length.toLocaleString("vi-VN")} file · ${formatBytes(selBytes)})`
+      : "Chọn ít nhất 1 file";
+
+  const extBytes = previewData.ext_bytes || {};
+  $("extChips").innerHTML = Object.entries(previewData.extensions || {})
+    .sort((a, b) => b[1] - a[1])
     .map(([ext, cnt]) => {
-      const allExtChecked = previewData.files
+      const allExtChecked = allFiles
         .filter((f) => f.ext === ext)
         .every((f) => previewSelectedIds.has(f.id));
-      return `<button class="ext-chip ${allExtChecked ? "active" : ""}" data-ext="${escapeHtml(ext)}">${escapeHtml(ext)} (${cnt})</button>`;
+      const szHint = extBytes[ext] > 0 ? ` · ${formatBytes(extBytes[ext])}` : "";
+      return `<button class="ext-chip ${allExtChecked ? "active" : ""}" data-ext="${escapeHtml(ext)}">${escapeHtml(ext)} (${cnt.toLocaleString("vi-VN")}${szHint})</button>`;
     })
     .join("");
 
   document.querySelectorAll(".ext-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
       const ext = chip.dataset.ext;
-      const targets = previewData.files.filter((f) => f.ext === ext);
+      const targets = allFiles.filter((f) => f.ext === ext);
       const allOn = targets.every((f) => previewSelectedIds.has(f.id));
       targets.forEach((f) => {
         if (allOn) previewSelectedIds.delete(f.id);
@@ -538,8 +798,12 @@ function renderPreviewModal() {
     });
   });
 
-  $("previewList").innerHTML = previewData.files
-    .slice(0, 500)
+  const filtered = previewSearchQuery
+    ? allFiles.filter((f) => (f.rel || f.name || "").toLowerCase().includes(previewSearchQuery))
+    : allFiles;
+  const visible = filtered.slice(0, previewLimit);
+
+  let listHtml = visible
     .map((f) => {
       const checked = previewSelectedIds.has(f.id) ? "checked" : "";
       return `
@@ -551,6 +815,21 @@ function renderPreviewModal() {
       `;
     })
     .join("");
+
+  if (filtered.length > visible.length) {
+    listHtml += `<button class="btn-mini" id="previewMoreBtn" style="align-self:center;margin-top:6px;">Hiện thêm (${(filtered.length - visible.length).toLocaleString("vi-VN")} file nữa)</button>`;
+  }
+
+  $("previewList").innerHTML =
+    listHtml || `<div style="font-size:12px;color:var(--text-muted);padding:6px;">Không tìm thấy file phù hợp.</div>`;
+
+  const moreBtn = document.getElementById("previewMoreBtn");
+  if (moreBtn) {
+    moreBtn.addEventListener("click", () => {
+      previewLimit += 400;
+      renderPreviewModal();
+    });
+  }
 
   document.querySelectorAll(".preview-chk").forEach((chk) => {
     chk.addEventListener("change", () => {
@@ -679,10 +958,9 @@ async function init() {
   switchTab(currentSettings.active_tab || "download", false, true);
 }
 
-$("addBtn").addEventListener("click", addLinks);
-$("previewBtn").addEventListener("click", openPreview);
+$("addBtn").addEventListener("click", openPreview);
 $("linkInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") addLinks();
+  if (e.key === "Enter") openPreview();
 });
 
 // Drag & Drop URL support
@@ -749,7 +1027,20 @@ $("logToggleBtn").addEventListener("click", () => {
 });
 
 // Preview Modal controls
-$("closePreviewBtn").addEventListener("click", () => $("previewModal").classList.add("hidden"));
+$("closePreviewBtn").addEventListener("click", () => {
+  previewScanSeq += 1;
+  $("previewModal").classList.add("hidden");
+});
+$("previewSearchInput").addEventListener("input", (e) => {
+  previewSearchQuery = (e.target.value || "").trim().toLowerCase();
+  previewLimit = 300;
+  renderPreviewModal();
+});
+$("previewDirectBtn").addEventListener("click", async () => {
+  previewScanSeq += 1;
+  $("previewModal").classList.add("hidden");
+  await addLinksDirect(previewPendingText);
+});
 $("previewSelectAllBtn").addEventListener("click", () => {
   if (!previewData) return;
   if (previewSelectedIds.size === previewData.files.length) {
@@ -761,7 +1052,16 @@ $("previewSelectAllBtn").addEventListener("click", () => {
 });
 $("previewDownloadBtn").addEventListener("click", async () => {
   if (!previewData || !previewSelectedIds.size) return;
-  await window.pywebview.api.enqueue_filtered(previewData.url, Array.from(previewSelectedIds));
+  const allSelected = previewSelectedIds.size === previewData.files.length;
+  const idsPayload = allSelected ? null : Array.from(previewSelectedIds);
+  const res = await window.pywebview.api.enqueue_filtered(
+    previewData.raw_text || previewData.url,
+    idsPayload
+  );
+  if (res && !res.ok && res.error) {
+    alert(res.error);
+    return;
+  }
   $("previewModal").classList.add("hidden");
   $("linkInput").value = "";
 });

@@ -21,7 +21,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>DriveFlow</h1>
-            <span class="version-badge" id="versionBadge">v2.6.5</span>
+            <span class="version-badge" id="versionBadge">v2.6.6</span>
           </div>
         </div>
       </div>
@@ -85,7 +85,6 @@
           spellcheck="false"
         />
         <button class="btn-secondary" id="pasteBtn">Dán</button>
-        <button class="btn-secondary" id="previewBtn" title="Xem trước danh sách file và lọc đuôi trước khi tải">Xem trước</button>
         <button class="btn-primary" id="addBtn">+ Thêm &amp; tải</button>
       </div>
       <p class="helper-text">
@@ -309,25 +308,33 @@
 
     <!-- Footer -->
     <footer class="footer" id="footerText">
-      DriveFlow v2.6.5 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
+      DriveFlow v2.6.6 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
     </footer>
   </div>
 
-  <!-- Preview & Filter Modal -->
+  <!-- Preview & Pre-download Check Modal -->
   <div class="modal-backdrop hidden" id="previewModal">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h3 id="previewTitle">Xem trước &amp; Lọc file</h3>
+        <h3 id="previewTitle">Kiểm tra trước khi tải</h3>
         <button class="icon-close" id="closePreviewBtn">×</button>
       </div>
       <div class="modal-body">
-        <div class="preview-summary" id="previewSummary">Đang quét...</div>
+        <div class="preview-stats-grid hidden" id="previewStatsGrid"></div>
+        <div class="preview-summary" id="previewSummary">Đang quét cấu trúc Google Drive...</div>
+        <div class="preview-tools-row hidden" id="previewToolsRow">
+          <input type="text" id="previewSearchInput" class="text-input preview-search" placeholder="Tìm tên file hoặc thư mục con..." />
+        </div>
         <div class="ext-chips" id="extChips"></div>
         <div class="preview-list" id="previewList"></div>
       </div>
-      <div class="modal-footer">
-        <button class="btn-secondary btn-sm" id="previewSelectAllBtn">Chọn tất cả</button>
-        <button class="btn-primary btn-sm" id="previewDownloadBtn">Tải các mục đã chọn</button>
+      <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;">
+        <span class="preview-dest-hint" id="previewDestHint"></span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button class="btn-secondary btn-sm hidden" id="previewDirectBtn">⚡ Tải ngay không chờ quét</button>
+          <button class="btn-secondary btn-sm" id="previewSelectAllBtn">Bỏ chọn / Chọn tất cả</button>
+          <button class="btn-primary btn-sm" id="previewDownloadBtn">⬇️ Bắt đầu tải</button>
+        </div>
       </div>
     </div>
   </div>

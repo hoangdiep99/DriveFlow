@@ -569,7 +569,7 @@
       </p>
 
       <div class="hero-cta-row">
-        <a class="btn-primary" id="primaryDlBtn" href="https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-Setup.exe">
+        <a class="btn-primary" id="primaryDlBtn" href="https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev/latest/DriveFlow-Setup.exe">
           ⬇️ <span id="primaryDlText">Tải bộ cài DriveFlow cho Windows</span>
         </a>
         <a class="btn-ghost" href="#download">Xem tất cả bản cài Win &amp; Mac</a>
@@ -581,7 +581,7 @@
           <div class="stat-label">Tổng lượt tải</div>
         </div>
         <div class="stat-item">
-          <div class="stat-value" id="latestVersion">v2.5.0</div>
+          <div class="stat-value" id="latestVersion">v2.6.4</div>
           <div class="stat-label">Phiên bản hiện tại</div>
         </div>
         <div class="stat-item">
@@ -594,20 +594,20 @@
     <!-- Download Section -->
     <section class="section" id="download">
       <h2 class="section-title">Chọn bản cài đặt phù hợp với máy của bạn</h2>
-      <p class="section-sub">Chạy hoàn toàn trên máy cá nhân · Lượt tải được cập nhật tự động theo thời gian thực</p>
+      <p class="section-sub">Chạy hoàn toàn trên máy cá nhân · Tải tốc độ cao qua Cloudflare CDN (APAC)</p>
 
       <div class="dl-grid">
         <div class="dl-card" id="cardWin">
           <div class="dl-os">🪟 Windows 10 / 11 (64-bit)</div>
           <div class="dl-file">DriveFlow-Setup.exe</div>
           <div class="dl-meta">
-            <span id="sizeWin">~36 MB · Tự cập nhật 1 chạm</span>
+            <span id="sizeWin">~26.6 MB · Tự cập nhật 1 chạm</span>
             <span id="dlWin">Lượt tải: —</span>
           </div>
-          <a class="dl-btn" id="linkWin" href="https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-Setup.exe">
+          <a class="dl-btn" id="linkWin" href="https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev/latest/DriveFlow-Setup.exe">
             ⬇️ Tải bộ cài Windows
           </a>
-          <a id="linkWinPortable" href="https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow.exe" style="text-align:center;font-size:12px;color:var(--muted);margin-top:-4px;">
+          <a id="linkWinPortable" href="https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev/latest/DriveFlow.exe" style="text-align:center;font-size:12px;color:var(--muted);margin-top:-4px;">
             Hoặc tải bản Portable chạy ngay (DriveFlow.exe)
           </a>
         </div>
@@ -619,7 +619,7 @@
             <span id="sizeMacArm">~52.8 MB</span>
             <span id="dlMacArm">Lượt tải: —</span>
           </div>
-          <a class="dl-btn" id="linkMacArm" href="https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-macOS-arm64.dmg">
+          <a class="dl-btn" id="linkMacArm" href="https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev/latest/DriveFlow-macOS-arm64.dmg">
             ⬇️ Tải cho Mac M1 / M2 / M3 / M4
           </a>
         </div>
@@ -628,10 +628,10 @@
           <div class="dl-os">💻 macOS Intel (x86_64)</div>
           <div class="dl-file">DriveFlow-macOS-x86_64.dmg</div>
           <div class="dl-meta">
-            <span id="sizeMacIntel">~51.7 MB</span>
+            <span id="sizeMacIntel">~51.6 MB</span>
             <span id="dlMacIntel">Lượt tải: —</span>
           </div>
-          <a class="dl-btn" id="linkMacIntel" href="https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-macOS-x86_64.dmg">
+          <a class="dl-btn" id="linkMacIntel" href="https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev/latest/DriveFlow-macOS-x86_64.dmg">
             ⬇️ Tải cho Mac Intel
           </a>
         </div>
@@ -781,13 +781,15 @@
       el.appendChild(tag);
     }
 
+    const R2_BASE = "https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev";
+
     if (isMac) {
       markRecommended("cardMacArm");
-      primaryBtn.href = "https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-macOS-arm64.dmg";
+      primaryBtn.href = `${R2_BASE}/latest/DriveFlow-macOS-arm64.dmg`;
       primaryText.textContent = "Tải DriveFlow cho macOS (M1–M4)";
     } else {
       markRecommended("cardWin");
-      primaryBtn.href = "https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-Setup.exe";
+      primaryBtn.href = `${R2_BASE}/latest/DriveFlow-Setup.exe`;
       primaryText.textContent = "Tải bộ cài DriveFlow cho Windows";
     }
 
@@ -835,24 +837,26 @@
         if (winPrimary) {
           document.getElementById("sizeWin").textContent = `${fmtMB(winPrimary.size)}${winSetup ? " · Tự cập nhật 1 chạm" : ""}`;
           document.getElementById("dlWin").textContent = `Lượt tải: ${winTotalDl.toLocaleString("vi-VN")}`;
-          document.getElementById("linkWin").href = winPrimary.browser_download_url;
-          if (!isMac) primaryBtn.href = winPrimary.browser_download_url;
+          const winUrl = `${R2_BASE}/latest/${winPrimary.name}`;
+          document.getElementById("linkWin").href = winUrl;
+          if (!isMac) primaryBtn.href = winUrl;
         }
         if (winPort && document.getElementById("linkWinPortable")) {
-          document.getElementById("linkWinPortable").href = winPort.browser_download_url;
+          document.getElementById("linkWinPortable").href = `${R2_BASE}/latest/DriveFlow.exe`;
         }
         if (assetMap["DriveFlow-macOS-arm64.dmg"]) {
           const a = assetMap["DriveFlow-macOS-arm64.dmg"];
           document.getElementById("sizeMacArm").textContent = fmtMB(a.size);
           document.getElementById("dlMacArm").textContent = `Lượt tải: ${macArmTotalDl.toLocaleString("vi-VN")}`;
-          document.getElementById("linkMacArm").href = a.browser_download_url;
-          if (isMac) primaryBtn.href = a.browser_download_url;
+          const armUrl = `${R2_BASE}/latest/DriveFlow-macOS-arm64.dmg`;
+          document.getElementById("linkMacArm").href = armUrl;
+          if (isMac) primaryBtn.href = armUrl;
         }
         if (assetMap["DriveFlow-macOS-x86_64.dmg"]) {
           const a = assetMap["DriveFlow-macOS-x86_64.dmg"];
           document.getElementById("sizeMacIntel").textContent = fmtMB(a.size);
           document.getElementById("dlMacIntel").textContent = `Lượt tải: ${macIntelTotalDl.toLocaleString("vi-VN")}`;
-          document.getElementById("linkMacIntel").href = a.browser_download_url;
+          document.getElementById("linkMacIntel").href = `${R2_BASE}/latest/DriveFlow-macOS-x86_64.dmg`;
         }
       } catch (_) {}
     }

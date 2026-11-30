@@ -1853,6 +1853,9 @@ async function loadCleanerCachedIfAny() {
   const res = await window.pywebview.api.cleaner_get_cached();
   if (res && res.ok && res.result) {
     cleanerResult = res.result;
+    const s = cleanerResult.summary || {};
+    $("cleanerScanBtn").textContent = "🔍 Quét lại dung lượng";
+    $("cleanerStatusText").textContent = `📦 Đã nạp bản quét lưu tạm (${cleanerResult.scanned_at || ""}) — ${(s.total_files || 0).toLocaleString("vi-VN")} file · ${(s.duplicate_groups_count || 0).toLocaleString("vi-VN")} nhóm trùng (${formatBytes(s.reclaimable_bytes || 0)} có thể giải phóng).`;
     renderCleanerResult();
   }
 }

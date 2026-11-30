@@ -359,6 +359,7 @@ class AppBridge:
 
     def disconnect_oauth(self) -> dict[str, Any]:
         self._auth.disconnect()
+        self._cleaner.clear_cache()
         payload = self._auth_payload()
         self._emit_to_ui("auth", payload)
         return {"ok": True, "auth": payload}

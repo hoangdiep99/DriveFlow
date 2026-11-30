@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import gzip
+import json
 import os
 import random
 import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import requests
 
-from core.config import FOLDER_MIME, format_network_error_vi, maybe_enable_ipv4_fallback
+from core.config import FOLDER_MIME, format_network_error_vi, get_config_dir, maybe_enable_ipv4_fallback
 from core.drive_auth import DriveAuthManager
 
 _IMAGE_EXTS = {
@@ -228,7 +231,7 @@ def analyze_drive_items(
     free_bytes = max(0, limit - used_total) if limit > 0 else 0
 
     return {
-        "scanned_at": time.strftime("%H:%M:%S"),
+        "scanned_at": time.strftime("%H:%M:%S %d/%m/%Y"),
         "summary": {
             "limit": limit,
             "used_total": used_total,
@@ -251,7 +254,12 @@ def analyze_drive_items(
 class DriveCleaner:
     """Scans Google Drive storage, detects exact MD5 duplicates, and safely trashes unwanted files."""
 
-    def __init__(self, auth: DriveAuthManager, on_event: Callable[[str, Any], None]) -> None:
+    def __init__(
+        self,
+        auth: DriveAuthManager,
+        on_event: Callable[[str, Any], None],
+        cache_path: Optional[Path] = None,
+    ) -> None:
         self.auth = auth
         self.on_event = on_event
         self._lock = threading.Lock()
@@ -262,6 +270,74 @@ class DriveCleaner:
         self._quota_info: dict[str, Any] = {}
         self._root_id: Optional[str] = None
         self._last_result: Optional[dict[str, Any]] = None
+        cfg_dir = getattr(auth, "config_dir", None) or get_config_dir()
+        self._cache_path = Path(cache_path) if cache_path is not None else (cfg_dir / "cleaner_cache.json.gz")
+        self._cache_loaded = False
+
+    def _save_cache(
+        self,
+        raw_items: list[dict[str, Any]],
+        quota_info: dict[str, Any],
+        root_id: Optional[str],
+        result: Optional[dict[str, Any]],
+    ) -> None:
+        if not result:
+            return
+        try:
+            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self._cache_path.with_name(f"{self._cache_path.name}.tmp")
+            payload = {
+                "version": 1,
+                "root_id": root_id,
+                "quota_info": quota_info,
+                "raw_items": raw_items,
+                "result": result,
+            }
+            with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=4) as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp_path, self._cache_path)
+        except Exception:
+            pass
+
+    def _ensure_cache_loaded(self) -> None:
+        with self._lock:
+            if self._cache_loaded or self._last_result is not None:
+                self._cache_loaded = True
+                return
+            self._cache_loaded = True
+            cache_file = self._cache_path
+        if not cache_file.exists():
+            return
+        try:
+            with gzip.open(cache_file, "rt", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            result = data.get("result")
+            if not isinstance(result, dict):
+                return
+            with self._lock:
+                if self._last_result is not None:
+                    return
+                self._raw_items = list(data.get("raw_items") or [])
+                self._quota_info = dict(data.get("quota_info") or {})
+                self._root_id = data.get("root_id")
+                self._last_result = result
+        except Exception:
+            pass
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._raw_items = []
+            self._quota_info = {}
+            self._root_id = None
+            self._last_result = None
+            self._cache_loaded = True
+            cache_file = self._cache_path
+        try:
+            cache_file.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def _get_session(self) -> requests.Session:
         sess = getattr(self._thread_local, "session", None)
@@ -319,6 +395,7 @@ class DriveCleaner:
         raise last_exc
 
     def get_last_result(self) -> Optional[dict[str, Any]]:
+        self._ensure_cache_loaded()
         with self._lock:
             return self._last_result
 
@@ -374,6 +451,8 @@ class DriveCleaner:
                     self._quota_info = quota
                     self._root_id = root_id
                     self._last_result = result
+                    self._cache_loaded = True
+                self._save_cache(items, quota, root_id, result)
                 self.on_event("cleaner_state", {"stage": "done", "result": result})
             except Exception as exc:
                 self.on_event("cleaner_state", {"stage": "error", "error": str(exc)})
@@ -390,6 +469,7 @@ class DriveCleaner:
             return {"ok": False, "error": "Chưa chọn mục nào."}
 
         def _worker() -> None:
+            self._ensure_cache_loaded()
             self.on_event(
                 "cleaner_state",
                 {"stage": "trashing", "done": 0, "total": len(ids)},
@@ -439,6 +519,12 @@ class DriveCleaner:
                         self._raw_items, quota_info=self._quota_info, root_id=self._root_id
                     )
                 updated_res = self._last_result
+                snap_items = list(self._raw_items)
+                snap_quota = dict(self._quota_info)
+                snap_root = self._root_id
+
+            if trashed_ids and updated_res:
+                self._save_cache(snap_items, snap_quota, snap_root, updated_res)
 
             self.on_event(
                 "cleaner_state",
@@ -455,6 +541,7 @@ class DriveCleaner:
         return {"ok": True}
 
     def empty_trash(self) -> dict[str, Any]:
+        self._ensure_cache_loaded()
         try:
             self._api_request("DELETE", "files/trash")
             with self._lock:
@@ -468,6 +555,12 @@ class DriveCleaner:
                         self._raw_items, quota_info=self._quota_info, root_id=self._root_id
                     )
                 updated_res = self._last_result
+                snap_items = list(self._raw_items)
+                snap_quota = dict(self._quota_info)
+                snap_root = self._root_id
+
+            if updated_res:
+                self._save_cache(snap_items, snap_quota, snap_root, updated_res)
             return {"ok": True, "result": updated_res}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}

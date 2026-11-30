@@ -21,7 +21,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>DriveFlow</h1>
-            <span class="version-badge" id="versionBadge">v2.5.0</span>
+            <span class="version-badge" id="versionBadge">v2.6.0</span>
           </div>
         </div>
       </div>
@@ -68,6 +68,7 @@
     <nav class="mode-tabs">
       <button class="mode-tab active" data-tab="download">↓ Tải xuống từ Drive</button>
       <button class="mode-tab" data-tab="explorer">↑ Tải lên &amp; Quản lý Drive (Explorer)</button>
+      <button class="mode-tab" data-tab="cleaner">🧹 Dọn dẹp &amp; Dung lượng</button>
     </nav>
 
     <div id="tabDownload" class="tab-panel">
@@ -237,6 +238,57 @@
       </section>
     </div>
 
+    <!-- Storage Cleaner Tab -->
+    <div id="tabCleaner" class="tab-panel hidden">
+      <section class="card cleaner-top-card">
+        <div class="cleaner-header">
+          <div>
+            <div class="explorer-cloud-title">🧹 PHÂN TÍCH DUNG LƯỢNG &amp; TÌM FILE TRÙNG LẶP</div>
+            <div class="cleaner-sub" id="cleanerStatusText">
+              Quét trực tiếp trên Google Drive (không tốn băng thông tải về) để tìm file trùng MD5 và file chiếm nhiều dung lượng nhất.
+            </div>
+          </div>
+          <div class="cleaner-header-actions">
+            <button class="btn-secondary btn-sm hidden" id="cleanerCancelBtn">Huỷ quét</button>
+            <button class="btn-primary btn-sm" id="cleanerScanBtn">🔍 Quét dung lượng Drive</button>
+          </div>
+        </div>
+
+        <div class="cleaner-quota-wrap hidden" id="cleanerQuotaWrap">
+          <div class="cleaner-quota-row">
+            <span id="cleanerQuotaLabel">Đã dùng: —</span>
+            <span id="cleanerQuotaDetail">—</span>
+          </div>
+          <div class="cleaner-bar-track">
+            <div class="cleaner-bar-fill" id="cleanerQuotaFill" style="width:0%"></div>
+          </div>
+          <div class="cleaner-stats-grid" id="cleanerStatsGrid"></div>
+        </div>
+      </section>
+
+      <section class="card cleaner-body-card">
+        <div class="cleaner-toolbar">
+          <div class="cleaner-subtabs">
+            <button class="cleaner-subtab active" data-cview="duplicates" id="cTabDup">👯 File trùng lặp (<span id="cDupCount">0</span>)</button>
+            <button class="cleaner-subtab" data-cview="files" id="cTabFiles">📦 File nặng nhất (<span id="cFilesCount">0</span>)</button>
+            <button class="cleaner-subtab" data-cview="folders" id="cTabFolders">📁 Thư mục nặng nhất (<span id="cFoldersCount">0</span>)</button>
+          </div>
+          <div class="cleaner-actions" id="cleanerSelectionBar">
+            <button class="btn-secondary btn-sm" id="cleanerAutoSelectBtn" title="Giữ lại 1 bản gốc cũ nhất, tự tick chọn các bản sao thừa">⚡ Chọn tự động bản thừa</button>
+            <button class="btn-secondary btn-sm" id="cleanerClearSelBtn">Bỏ chọn</button>
+            <button class="btn-danger btn-sm" id="cleanerTrashSelBtn" disabled>🗑 Chuyển vào Thùng rác (0)</button>
+            <button class="btn-secondary btn-sm hidden" id="cleanerEmptyTrashBtn">🔥 Dọn sạch Thùng rác</button>
+          </div>
+        </div>
+
+        <div class="cleaner-list" id="cleanerList">
+          <div class="empty-state">
+            Bấm <b>"🔍 Quét dung lượng Drive"</b> ở trên để thống kê dung lượng từng nhóm file, thư mục nặng nhất và tìm file trùng lặp (theo MD5).
+          </div>
+        </div>
+      </section>
+    </div>
+
     <!-- Logs Card -->
     <section class="card log-card">
       <div class="log-header-row">
@@ -257,7 +309,7 @@
 
     <!-- Footer -->
     <footer class="footer" id="footerText">
-      DriveFlow v2.5.0 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
+      DriveFlow v2.6.0 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
     </footer>
   </div>
 

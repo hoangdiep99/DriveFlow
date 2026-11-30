@@ -596,3 +596,136 @@ def test_updater_prefers_windows_setup_and_builds_silent_cmd(tmp_path: Path, mon
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_upload_history_persistence_and_resume_across_restart(tmp_path: Path):
+    from core.drive_auth import DriveAuthManager
+    from core.uploader import UploadFileTask, UploadJob, UploadManager
+
+    hist_file = tmp_path / "upload_history.json"
+    sample_file = tmp_path / "RAW_28_11.rar"
+    sample_file.write_bytes(b"A" * 2048)
+
+    mgr1 = UploadManager(auth=DriveAuthManager(), on_event=lambda *_: None, history_path=hist_file)
+    job = UploadJob(
+        job_id="up_persist_1",
+        local_paths=[str(sample_file)],
+        target_folder_id="root",
+        target_folder_name="My Drive",
+        status="uploading",
+        title="RAW_28_11.rar",
+        total_files=2,
+        completed_files=1,
+        total_bytes=4096,
+        uploaded_bytes=3072,
+        elapsed_sec=120.5,
+        tasks=[
+            UploadFileTask(
+                local_path=tmp_path / "done.jpg",
+                name="done.jpg",
+                size=2048,
+                drive_parent_id="root",
+                relative_path="done.jpg",
+                uploaded_offset=2048,
+                completed=True,
+            ),
+            UploadFileTask(
+                local_path=sample_file,
+                name="RAW_28_11.rar",
+                size=2048,
+                drive_parent_id="root",
+                relative_path="RAW_28_11.rar",
+                session_uri="https://upload.example.com/resumable/abc123",
+                uploaded_offset=1024,
+                completed=False,
+            ),
+        ],
+    )
+    with mgr1._lock:
+        mgr1._jobs[job.job_id] = job
+        mgr1._job_order.append(job.job_id)
+    mgr1.flush_history()
+    assert hist_file.exists()
+
+    # Simulate fresh app restart loading saved upload_history.json
+    mgr2 = UploadManager(auth=DriveAuthManager(), on_event=lambda *_: None, history_path=hist_file)
+    restored = mgr2._jobs.get("up_persist_1")
+    assert restored is not None
+    # Active upload from previous session must safely start as paused so user controls resume
+    assert restored.status == "paused"
+    assert restored.pause_event.is_set()
+    assert len(restored.tasks) == 2
+    assert restored.tasks[0].completed is True
+    assert restored.tasks[1].session_uri == "https://upload.example.com/resumable/abc123"
+    assert restored.tasks[1].uploaded_offset == 1024
+    assert restored.elapsed_sec == 120.5
+
+
+def test_storage_cleaner_analyzes_duplicates_folders_and_categories():
+    from core.cleaner import analyze_drive_items
+    from core.config import FOLDER_MIME
+
+    raw_items = [
+        {"id": "fld_2026", "name": "2026", "mimeType": FOLDER_MIME, "parents": ["root_id"]},
+        {"id": "fld_a", "name": "Wedding A", "mimeType": FOLDER_MIME, "parents": ["fld_2026"]},
+        {"id": "fld_b", "name": "Backup B", "mimeType": FOLDER_MIME, "parents": ["root_id"]},
+        {
+            "id": "f1",
+            "name": "DIP_0001.NEF",
+            "mimeType": "image/x-nikon-nef",
+            "size": "30000000",
+            "md5Checksum": "deadbeef1111",
+            "parents": ["fld_a"],
+            "modifiedTime": "2026-11-28T10:00:00Z",
+        },
+        {
+            "id": "f2",
+            "name": "DIP_0001_copy.NEF",
+            "mimeType": "image/x-nikon-nef",
+            "size": "30000000",
+            "md5Checksum": "deadbeef1111",
+            "parents": ["fld_b"],
+            "modifiedTime": "2026-11-29T12:00:00Z",
+        },
+        {
+            "id": "f3",
+            "name": "Highlight.mp4",
+            "mimeType": "video/mp4",
+            "size": "500000000",
+            "md5Checksum": "cafebabe2222",
+            "parents": ["fld_a"],
+            "modifiedTime": "2026-11-29T15:00:00Z",
+        },
+    ]
+    quota = {
+        "limit": "2199023255552",
+        "usage": "565000000",
+        "usageInDrive": "560000000",
+        "usageInDriveTrash": "5000000",
+    }
+
+    res = analyze_drive_items(raw_items, quota_info=quota, root_id="root_id")
+    s = res["summary"]
+    assert s["total_files"] == 3
+    assert s["total_folders"] == 3
+    assert s["duplicate_groups_count"] == 1
+    assert s["duplicate_extra_files"] == 1
+    assert s["reclaimable_bytes"] == 30000000
+    assert s["trash_bytes"] == 5000000
+
+    # Verify oldest copy is kept by default and paths resolved cleanly
+    dup = res["duplicate_groups"][0]
+    assert dup["keep_id"] == "f1"
+    assert dup["items"][0]["folder_path"] == "My Drive / 2026 / Wedding A"
+    assert dup["items"][1]["folder_path"] == "My Drive / Backup B"
+
+    # Top file should be Highlight.mp4, top folder should be 2026 (recursive sum of Wedding A)
+    assert res["top_files"][0]["id"] == "f3"
+    assert res["top_folders"][0]["id"] == "fld_2026"
+    assert res["top_folders"][0]["bytes"] == 530000000
+    assert res["top_folders"][0]["file_count"] == 2
+
+    # Category totals check
+    cats = {c["key"]: c for c in res["categories"]}
+    assert cats["images"]["count"] == 2 and cats["images"]["bytes"] == 60000000
+    assert cats["videos"]["count"] == 1 and cats["videos"]["bytes"] == 500000000

@@ -21,6 +21,7 @@ from PIL import Image
 from webview.dom import DOMEventHandler
 
 from core.autostart import is_autostart_enabled, set_autostart
+from core.cleaner import DriveCleaner
 from core.config import APP_NAME, APP_VERSION, load_settings, save_settings
 from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
@@ -62,6 +63,7 @@ class AppBridge:
             reserve_bandwidth_pct=int(self._settings.get("reserve_bandwidth_pct", 20) or 20),
         )
         self._explorer = DriveExplorer(auth=self._auth)
+        self._cleaner = DriveCleaner(auth=self._auth, on_event=self._emit_to_ui)
         self._uploader = UploadManager(
             auth=self._auth,
             on_event=self._emit_to_ui,
@@ -585,6 +587,7 @@ class AppBridge:
                     "update_progress",
                     {"stage": "installing", "percent": 100, "version": version},
                 )
+                self._uploader.flush_history()
                 self._save_window_geometry()
                 self._close_instance_socket()
                 autostart_on = bool(self._settings.get("auto_start_minimized", True))
@@ -735,6 +738,23 @@ class AppBridge:
     def upload_clear_completed(self) -> None:
         self._uploader.clear_completed()
 
+    # --- Storage Cleaner API ---
+    def cleaner_get_cached(self) -> dict[str, Any]:
+        return {"ok": True, "result": self._cleaner.get_last_result()}
+
+    def cleaner_start_scan(self) -> dict[str, Any]:
+        return self._cleaner.start_scan()
+
+    def cleaner_cancel_scan(self) -> dict[str, Any]:
+        self._cleaner.cancel_scan()
+        return {"ok": True}
+
+    def cleaner_trash_files(self, file_ids: list[str]) -> dict[str, Any]:
+        return self._cleaner.trash_files(file_ids)
+
+    def cleaner_empty_trash(self) -> dict[str, Any]:
+        return self._cleaner.empty_trash()
+
 
 def _setup_tray(bridge: AppBridge, window: webview.Window) -> pystray.Icon | None:
     # On macOS, AppKit forbids running pystray on a background thread alongside Cocoa WKWebView.
@@ -850,6 +870,7 @@ def main() -> None:
     bridge._set_window(window)
 
     def on_closing() -> bool:
+        bridge._uploader.flush_history()
         bridge._save_window_geometry()
         if (
             platform.system() != "Darwin"

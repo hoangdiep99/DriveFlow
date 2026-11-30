@@ -23,6 +23,7 @@ from core.config import (
     estimate_eta_seconds,
     format_duration_vi,
     format_network_error_vi,
+    get_config_dir,
     maybe_enable_ipv4_fallback,
 )
 from core.downloader import BandwidthLimiter, compute_file_md5
@@ -323,6 +324,31 @@ class UploadFileTask:
     uploaded_offset: int = 0
     completed: bool = False
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "local_path": str(self.local_path),
+            "name": self.name,
+            "size": self.size,
+            "drive_parent_id": self.drive_parent_id,
+            "relative_path": self.relative_path,
+            "session_uri": self.session_uri,
+            "uploaded_offset": self.uploaded_offset,
+            "completed": self.completed,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "UploadFileTask":
+        return cls(
+            local_path=Path(raw.get("local_path") or ""),
+            name=raw.get("name") or "",
+            size=int(raw.get("size") or 0),
+            drive_parent_id=raw.get("drive_parent_id") or "root",
+            relative_path=raw.get("relative_path") or "",
+            session_uri=raw.get("session_uri") or None,
+            uploaded_offset=max(0, int(raw.get("uploaded_offset") or 0)),
+            completed=bool(raw.get("completed", False)),
+        )
+
 
 class _UploadStoppedError(Exception):
     """Internal signal to abort an in-flight streaming PUT immediately on pause/cancel."""
@@ -423,7 +449,17 @@ class UploadJob:
             "eta_sec": round(self.eta_sec, 1),
             "elapsed_sec": round(self.elapsed_sec, 1),
             "error_message": self.error_message,
+            "local_paths": self.local_paths,
+            "upload_workers": self.upload_workers,
+            "conflict_mode": self.conflict_mode,
         }
+
+    def to_history_dict(self) -> dict[str, Any]:
+        d = self.to_dict()
+        # Only persist per-file resumable task state while job is unfinished/resumable
+        if self.status in ("queued", "preparing", "uploading", "paused", "error") and self.tasks:
+            d["tasks"] = [t.to_dict() for t in self.tasks]
+        return d
 
 
 class UploadManager:
@@ -489,17 +525,93 @@ class UploadManager:
         auth: DriveAuthManager,
         on_event: Callable[[str, Any], None],
         max_speed_mbps: float = 0.0,
+        history_path: Optional[Path] = None,
     ) -> None:
         self.auth = auth
         self.on_event = on_event
         self.limiter = BandwidthLimiter(max_bytes_per_sec=max(0.0, float(max_speed_mbps or 0)) * 1024 * 1024)
+        self._history_path = history_path or (get_config_dir() / "upload_history.json")
+        self._history_lock = threading.Lock()
+        self._last_history_save = 0.0
         self._jobs: dict[str, UploadJob] = {}
         self._job_order: list[str] = []
         self._lock = threading.Lock()
         self._queue: queue.Queue[str] = queue.Queue()
         self._thread_local = threading.local()
+        self._load_history()
         self._worker = threading.Thread(target=self._run_loop, daemon=True)
         self._worker.start()
+
+    def _save_history(self, force: bool = True) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_history_save) < 2.5:
+            return
+        with self._history_lock:
+            if not force and (now - self._last_history_save) < 2.5:
+                return
+            try:
+                with self._lock:
+                    data = [
+                        self._jobs[jid].to_history_dict()
+                        for jid in self._job_order[:100]
+                        if jid in self._jobs
+                    ]
+                self._history_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._history_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, self._history_path)
+                self._last_history_save = time.monotonic()
+            except Exception:
+                pass
+
+    def flush_history(self) -> None:
+        """Persist current upload queue state immediately (called on exit/auto-update)."""
+        self._save_history(force=True)
+
+    def _load_history(self) -> None:
+        if not self._history_path.exists():
+            return
+        try:
+            items = json.loads(self._history_path.read_text(encoding="utf-8"))
+            if not isinstance(items, list):
+                return
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                jid = item.get("job_id") or uuid.uuid4().hex[:10]
+                status = item.get("status", "done")
+                if status in ("queued", "preparing", "uploading"):
+                    status = "paused"
+                raw_tasks = item.get("tasks") or []
+                tasks = [UploadFileTask.from_dict(t) for t in raw_tasks if isinstance(t, dict)]
+                local_paths = list(item.get("local_paths") or [])
+                if not local_paths and not tasks:
+                    continue
+                job = UploadJob(
+                    job_id=jid,
+                    local_paths=local_paths,
+                    target_folder_id=item.get("target_folder_id") or "root",
+                    target_folder_name=item.get("target_folder_name") or "My Drive",
+                    upload_workers=max(1, min(12, int(item.get("upload_workers") or 4))),
+                    conflict_mode=item.get("conflict_mode") or "skip_same",
+                    status=status,
+                    title=item.get("title") or "Upload",
+                    total_files=int(item.get("total_files") or len(tasks)),
+                    completed_files=int(item.get("completed_files") or 0),
+                    skipped_files=int(item.get("skipped_files") or 0),
+                    failed_files=int(item.get("failed_files") or 0),
+                    total_bytes=int(item.get("total_bytes") or sum(t.size for t in tasks)),
+                    uploaded_bytes=int(item.get("uploaded_bytes") or 0),
+                    elapsed_sec=float(item.get("elapsed_sec") or 0.0),
+                    error_message=item.get("error_message") or "",
+                    tasks=tasks,
+                )
+                if job.status == "paused":
+                    job.pause_event.set()
+                self._jobs[jid] = job
+                self._job_order.append(jid)
+        except Exception:
+            pass
 
     def set_speed_limit_mbps(self, mbps: float) -> None:
         self.limiter.set_limit_mbps(max(0.0, float(mbps or 0)))
@@ -507,10 +619,11 @@ class UploadManager:
     def _log(self, level: str, message: str) -> None:
         self.on_event("log", {"ts": time.strftime("%H:%M:%S"), "level": level, "message": message})
 
-    def _emit_jobs(self) -> None:
+    def _emit_jobs(self, force_save: bool = True) -> None:
         with self._lock:
             payload = [self._jobs[jid].to_dict() for jid in self._job_order if jid in self._jobs]
         self.on_event("upload_jobs", payload)
+        self._save_history(force=force_save)
 
     def _get_http_session(self) -> requests.Session:
         sess = getattr(self._thread_local, "session", None)
@@ -609,11 +722,14 @@ class UploadManager:
     def resume_job(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job or job.status != "paused":
+            if not job or job.status not in ("paused", "error"):
                 return False
             job.pause_event.clear()
             job.cancel_event.clear()
+            job.error_message = ""
+            job.failed_files = 0
             job.status = "queued"
+            self._log("info", f"Tiếp tục tải lên: {job.title}")
         self._queue.put(job_id)
         self._emit_jobs()
         return True
@@ -809,16 +925,20 @@ class UploadManager:
             self._emit_jobs()
             return
 
-        # Pre-check existing files per Drive folder
+        # Reconcile uploaded_bytes & pending list accurately (important when resuming after restart)
+        pending = [t for t in job.tasks if not t.completed]
+        job.uploaded_bytes = sum(t.size if t.completed else t.uploaded_offset for t in job.tasks)
+
+        # Pre-check existing files only for Drive folders still having pending uploads
         existing_by_folder: dict[str, dict[str, dict[str, Any]]] = {}
-        for t in job.tasks:
+        for t in pending:
             if t.drive_parent_id not in existing_by_folder:
                 existing_by_folder[t.drive_parent_id] = self._list_existing_children(
                     svc, t.drive_parent_id
                 )
 
         job.status = "uploading"
-        self._log("info", f"Bắt đầu tải lên '{job.title}': {len(job.tasks)} file ({job.upload_workers} luồng).")
+        self._log("info", f"Bắt đầu tải lên '{job.title}': {len(pending)}/{len(job.tasks)} file còn lại ({job.upload_workers} luồng).")
         self._emit_jobs()
 
         progress_lock = threading.Lock()
@@ -852,9 +972,8 @@ class UploadManager:
                 job.elapsed_sec = prev_elapsed + (now - start_time)
                 if now - last_emit[0] >= 0.2:
                     last_emit[0] = now
-                    self._emit_jobs()
+                    self._emit_jobs(force_save=False)
 
-        pending = [t for t in job.tasks if not t.completed]
         with ThreadPoolExecutor(max_workers=job.upload_workers) as pool:
             futures = [
                 pool.submit(
@@ -915,6 +1034,8 @@ class UploadManager:
     ) -> tuple[str, str]:
         existing = existing_files.get(task.name)
         overwrite_id: Optional[str] = None
+        if not task.local_path.exists():
+            return "error", f"Không tìm thấy file nguồn '{task.local_path}' để tiếp tục tải lên."
         if existing:
             if job.conflict_mode == "skip_same":
                 if int(existing.get("size") or -1) == task.size:

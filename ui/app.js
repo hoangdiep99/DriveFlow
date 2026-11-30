@@ -145,6 +145,9 @@ window.onBackendEvent = function (type, payload) {
       treeExpanded = new Set(["root"]);
       expStack = [{ id: "root", name: "My Drive" }];
       expSelectedIds.clear();
+      cleanerResult = null;
+      cleanerSelectedIds.clear();
+      $("cleanerQuotaWrap")?.classList.add("hidden");
       if (!$("tabExplorer").classList.contains("hidden")) {
         initExplorerTreeAndQuota();
         loadExplorer("root", "");
@@ -174,6 +177,8 @@ window.onBackendEvent = function (type, payload) {
     showUpdateBanner(payload);
   } else if (type === "update_progress") {
     handleUpdateProgress(payload);
+  } else if (type === "cleaner_state") {
+    handleCleanerEvent(payload);
   }
 };
 
@@ -565,12 +570,13 @@ function persistExplorerLocation() {
 }
 
 function switchTab(target, save = true, isInitialRestore = false) {
-  const activeTab = target === "explorer" ? "explorer" : "download";
+  const activeTab = target === "explorer" || target === "cleaner" ? target : "download";
   document.querySelectorAll(".mode-tab").forEach((t) => {
     t.classList.toggle("active", t.dataset.tab === activeTab);
   });
   $("tabDownload").classList.toggle("hidden", activeTab !== "download");
   $("tabExplorer").classList.toggle("hidden", activeTab !== "explorer");
+  $("tabCleaner").classList.toggle("hidden", activeTab !== "cleaner");
   if (save) {
     persistUiState({ active_tab: activeTab });
   }
@@ -580,6 +586,8 @@ function switchTab(target, save = true, isInitialRestore = false) {
       initExplorerTreeAndQuota();
     }
     loadExplorer(cur.id, "", { fallbackToRoot: isInitialRestore });
+  } else if (activeTab === "cleaner") {
+    loadCleanerCachedIfAny();
   }
 }
 
@@ -1799,7 +1807,11 @@ function renderUploadJobs(jobs) {
       } else if (isPaused) {
         actions = `<button class="btn-resume" onclick="resumeUpload('${job.job_id}')">Tiếp tục</button><button class="btn-cancel" onclick="cancelUpload('${job.job_id}')">Huỷ</button>`;
       } else {
-        actions = `<button class="icon-action-btn" onclick="removeUpload('${job.job_id}')">×</button>`;
+        const retryBtn =
+          job.status === "error"
+            ? `<button class="btn-resume" onclick="resumeUpload('${job.job_id}')">Thử lại</button>`
+            : "";
+        actions = `${retryBtn}<button class="icon-action-btn" onclick="removeUpload('${job.job_id}')">×</button>`;
       }
 
       return `
@@ -1816,6 +1828,279 @@ function renderUploadJobs(jobs) {
     })
     .join("");
 }
+
+// --- Storage Cleaner & Duplicate Analyzer ---
+let cleanerResult = null;
+let cleanerView = "duplicates"; // "duplicates" | "files" | "folders"
+let cleanerSelectedIds = new Set();
+
+async function loadCleanerCachedIfAny() {
+  if (cleanerResult) return;
+  const res = await window.pywebview.api.cleaner_get_cached();
+  if (res && res.ok && res.result) {
+    cleanerResult = res.result;
+    renderCleanerResult();
+  }
+}
+
+function updateCleanerSelectionButton() {
+  const btn = $("cleanerTrashSelBtn");
+  const count = cleanerSelectedIds.size;
+  btn.textContent = `🗑 Chuyển vào Thùng rác (${count})`;
+  btn.disabled = count === 0;
+}
+
+function renderCleanerResult() {
+  if (!cleanerResult) return;
+  const s = cleanerResult.summary || {};
+  $("cleanerQuotaWrap").classList.remove("hidden");
+
+  const limit = s.limit || 0;
+  const used = s.used_total || 0;
+  const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
+  $("cleanerQuotaLabel").textContent = limit
+    ? `Đã dùng: ${formatBytes(used)} / ${formatBytes(limit)} (${pct.toFixed(1)}%)`
+    : `Đã dùng: ${formatBytes(used)} (Không giới hạn)`;
+  $("cleanerQuotaDetail").textContent = `${(s.total_files || 0).toLocaleString("vi-VN")} file · ${(s.total_folders || 0).toLocaleString("vi-VN")} thư mục · Quét lúc ${cleanerResult.scanned_at || ""}`;
+  $("cleanerQuotaFill").style.width = `${pct}%`;
+
+  const cats = cleanerResult.categories || [];
+  const catHtml = cats
+    .map(
+      (c) => `
+      <div class="cleaner-stat-box">
+        <div class="cleaner-stat-val">${formatBytes(c.bytes)}</div>
+        <div class="cleaner-stat-lbl">${escapeHtml(c.label)} (${(c.count || 0).toLocaleString("vi-VN")})</div>
+      </div>`
+    )
+    .join("");
+
+  $("cleanerStatsGrid").innerHTML = `
+    ${catHtml}
+    <div class="cleaner-stat-box">
+      <div class="cleaner-stat-val" style="color:#fcd34d;">${formatBytes(s.reclaimable_bytes || 0)}</div>
+      <div class="cleaner-stat-lbl">Có thể dọn trùng (${s.duplicate_extra_files || 0} file)</div>
+    </div>
+    <div class="cleaner-stat-box">
+      <div class="cleaner-stat-val" style="color:#ff8ea1;">${formatBytes(s.trash_bytes || 0)}</div>
+      <div class="cleaner-stat-lbl">Đang ở Thùng rác</div>
+    </div>
+  `;
+
+  $("cDupCount").textContent = (cleanerResult.duplicate_groups || []).length;
+  $("cFilesCount").textContent = (cleanerResult.top_files || []).length;
+  $("cFoldersCount").textContent = (cleanerResult.top_folders || []).length;
+  $("cleanerEmptyTrashBtn").classList.toggle("hidden", !(s.trash_bytes > 0));
+
+  const showSelectionTools = cleanerView !== "folders";
+  $("cleanerAutoSelectBtn").classList.toggle("hidden", cleanerView !== "duplicates");
+  $("cleanerClearSelBtn").classList.toggle("hidden", !showSelectionTools);
+  $("cleanerTrashSelBtn").classList.toggle("hidden", !showSelectionTools);
+  updateCleanerSelectionButton();
+
+  const listEl = $("cleanerList");
+  if (cleanerView === "duplicates") {
+    const groups = cleanerResult.duplicate_groups || [];
+    if (!groups.length) {
+      listEl.innerHTML = `<div class="empty-state">🎉 Tuyệt vời! Không phát hiện file trùng lặp nào (theo MD5) trên Drive của bạn.</div>`;
+      return;
+    }
+    listEl.innerHTML = groups
+      .map(
+        (g) => `
+        <div class="dup-group">
+          <div class="dup-group-head">
+            <span><strong>${escapeHtml(g.items[0]?.name || "")}</strong> · ${g.count} bản giống hệt nhau (${formatBytes(g.size)}/file)</span>
+            <span class="dup-badge">Có thể giải phóng ${formatBytes(g.reclaimable_bytes)}</span>
+          </div>
+          ${g.items
+            .map((it) => {
+              const isKeep = it.id === g.keep_id;
+              const checked = cleanerSelectedIds.has(it.id) ? "checked" : "";
+              return `
+                <label class="cleaner-row" style="cursor:pointer;">
+                  <input type="checkbox" class="cleaner-chk" data-id="${it.id}" ${checked} />
+                  <div class="cleaner-row-main">
+                    <div class="cleaner-row-name">${escapeHtml(it.name)}</div>
+                    <div class="cleaner-row-path">${escapeHtml(it.folder_path)} · ${escapeHtml(it.modified_time || "")}</div>
+                  </div>
+                  ${isKeep ? `<span class="keep-badge">Nên giữ (bản gốc)</span>` : ""}
+                  <span class="cleaner-row-size">${formatBytes(it.size)}</span>
+                  <button class="btn-mini" onclick="event.preventDefault(); window.openCleanerLink('${escapeHtml(it.web_link)}')">Mở</button>
+                </label>`;
+            })
+            .join("")}
+        </div>`
+      )
+      .join("");
+  } else if (cleanerView === "files") {
+    const files = cleanerResult.top_files || [];
+    if (!files.length) {
+      listEl.innerHTML = `<div class="empty-state">Không có file nào.</div>`;
+      return;
+    }
+    listEl.innerHTML = files
+      .map((it) => {
+        const checked = cleanerSelectedIds.has(it.id) ? "checked" : "";
+        return `
+          <label class="cleaner-row" style="cursor:pointer;background:rgba(255,255,255,0.02);border:1px solid var(--card-border);border-radius:10px;">
+            <input type="checkbox" class="cleaner-chk" data-id="${it.id}" ${checked} />
+            <div class="cleaner-row-main">
+              <div class="cleaner-row-name">${escapeHtml(it.name)}</div>
+              <div class="cleaner-row-path">${escapeHtml(it.folder_path)} · ${escapeHtml(it.category)} · ${escapeHtml(it.modified_time || "")}</div>
+            </div>
+            <span class="cleaner-row-size">${formatBytes(it.size)}</span>
+            <button class="btn-mini" onclick="event.preventDefault(); window.openCleanerLink('${escapeHtml(it.web_link)}')">Mở</button>
+          </label>`;
+      })
+      .join("");
+  } else {
+    const folders = cleanerResult.top_folders || [];
+    if (!folders.length) {
+      listEl.innerHTML = `<div class="empty-state">Không có thư mục có dữ liệu.</div>`;
+      return;
+    }
+    listEl.innerHTML = folders
+      .map(
+        (fld) => `
+        <div class="cleaner-row" style="background:rgba(255,255,255,0.02);border:1px solid var(--card-border);border-radius:10px;">
+          <span style="font-size:18px;">📁</span>
+          <div class="cleaner-row-main">
+            <div class="cleaner-row-name">${escapeHtml(fld.name)}</div>
+            <div class="cleaner-row-path">${escapeHtml(fld.path)} · ${fld.file_count.toLocaleString("vi-VN")} file</div>
+          </div>
+          <span class="cleaner-row-size">${formatBytes(fld.bytes)}</span>
+          <button class="btn-mini" onclick="window.openCleanerFolderInExplorer('${fld.id}', '${escapeHtml(fld.name).replace(/'/g, "\\'")}')">Mở Explorer</button>
+        </div>`
+      )
+      .join("");
+  }
+}
+
+function handleCleanerEvent(ev) {
+  if (!ev) return;
+  if (ev.stage === "scanning") {
+    $("cleanerScanBtn").disabled = true;
+    $("cleanerScanBtn").textContent = "Đang quét...";
+    $("cleanerCancelBtn").classList.remove("hidden");
+    $("cleanerStatusText").textContent = `⏳ Đang quét cấu trúc Google Drive... (${(ev.scanned || 0).toLocaleString("vi-VN")} mục)`;
+  } else if (ev.stage === "done") {
+    $("cleanerScanBtn").disabled = false;
+    $("cleanerScanBtn").textContent = "🔍 Quét lại dung lượng";
+    $("cleanerCancelBtn").classList.add("hidden");
+    cleanerResult = ev.result;
+    cleanerSelectedIds.clear();
+    const s = cleanerResult?.summary || {};
+    $("cleanerStatusText").textContent = `✓ Quét xong ${(s.total_files || 0).toLocaleString("vi-VN")} file — tìm thấy ${s.duplicate_groups_count || 0} nhóm trùng (${formatBytes(s.reclaimable_bytes || 0)} có thể giải phóng).`;
+    renderCleanerResult();
+  } else if (ev.stage === "trashing") {
+    $("cleanerTrashSelBtn").disabled = true;
+    $("cleanerStatusText").textContent = `⏳ Đang chuyển vào Thùng rác (${ev.done || 0}/${ev.total || 0})...`;
+  } else if (ev.stage === "trash_done") {
+    cleanerSelectedIds.clear();
+    if (ev.result) cleanerResult = ev.result;
+    renderCleanerResult();
+    $("cleanerStatusText").textContent = ev.error
+      ? `⚠️ Đã chuyển ${ev.trashed_count || 0} mục vào Thùng rác (${formatBytes(ev.trashed_bytes || 0)}), có lỗi: ${ev.error}`
+      : `✓ Đã chuyển ${ev.trashed_count || 0} mục vào Thùng rác Drive (giải phóng ${formatBytes(ev.trashed_bytes || 0)}).`;
+  } else if (ev.stage === "cancelled") {
+    $("cleanerScanBtn").disabled = false;
+    $("cleanerScanBtn").textContent = "🔍 Quét dung lượng Drive";
+    $("cleanerCancelBtn").classList.add("hidden");
+    $("cleanerStatusText").textContent = "Đã dừng quét dung lượng.";
+  } else if (ev.stage === "error") {
+    $("cleanerScanBtn").disabled = false;
+    $("cleanerScanBtn").textContent = "🔍 Quét dung lượng Drive";
+    $("cleanerCancelBtn").classList.add("hidden");
+    $("cleanerStatusText").textContent = `⚠️ Lỗi quét dung lượng: ${ev.error || "Không xác định"}`;
+  }
+}
+
+window.openCleanerLink = (url) => {
+  if (url) window.pywebview.api.open_external_url(url);
+};
+
+window.openCleanerFolderInExplorer = (id, name) => {
+  expStack = [{ id: "root", name: treeRootName || "My Drive" }, { id, name }];
+  switchTab("explorer", true);
+};
+
+$("cleanerList").addEventListener("change", (e) => {
+  if (e.target && e.target.classList.contains("cleaner-chk")) {
+    const id = e.target.dataset.id;
+    if (e.target.checked) cleanerSelectedIds.add(id);
+    else cleanerSelectedIds.delete(id);
+    updateCleanerSelectionButton();
+  }
+});
+
+$("cleanerScanBtn").addEventListener("click", async () => {
+  const res = await window.pywebview.api.cleaner_start_scan();
+  if (res && !res.ok && res.error) alert(res.error);
+});
+
+$("cleanerCancelBtn").addEventListener("click", async () => {
+  await window.pywebview.api.cleaner_cancel_scan();
+});
+
+document.querySelectorAll(".cleaner-subtab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    cleanerView = btn.dataset.cview || "duplicates";
+    document.querySelectorAll(".cleaner-subtab").forEach((b) => {
+      b.classList.toggle("active", b === btn);
+    });
+    cleanerSelectedIds.clear();
+    renderCleanerResult();
+  });
+});
+
+$("cleanerAutoSelectBtn").addEventListener("click", () => {
+  if (!cleanerResult || !cleanerResult.duplicate_groups) return;
+  cleanerSelectedIds.clear();
+  cleanerResult.duplicate_groups.forEach((g) => {
+    (g.items || []).forEach((it) => {
+      if (it.id !== g.keep_id) cleanerSelectedIds.add(it.id);
+    });
+  });
+  renderCleanerResult();
+});
+
+$("cleanerClearSelBtn").addEventListener("click", () => {
+  cleanerSelectedIds.clear();
+  renderCleanerResult();
+});
+
+$("cleanerTrashSelBtn").addEventListener("click", async () => {
+  const ids = Array.from(cleanerSelectedIds);
+  if (!ids.length) return;
+  if (!confirm(`Chuyển ${ids.length} file đã chọn vào Thùng rác Google Drive?\n(Bạn vẫn có thể khôi phục lại trong Thùng rác nếu cần.)`)) {
+    return;
+  }
+  const res = await window.pywebview.api.cleaner_trash_files(ids);
+  if (res && !res.ok && res.error) alert(res.error);
+});
+
+$("cleanerEmptyTrashBtn").addEventListener("click", async () => {
+  if (!confirm("Dọn sạch toàn bộ Thùng rác Google Drive?\nHành động này sẽ xoá vĩnh viễn các file đang ở trong Thùng rác và giải phóng dung lượng ngay lập tức!")) {
+    return;
+  }
+  const btn = $("cleanerEmptyTrashBtn");
+  btn.disabled = true;
+  btn.textContent = "Đang dọn...";
+  try {
+    const res = await window.pywebview.api.cleaner_empty_trash();
+    if (res && res.ok) {
+      if (res.result) cleanerResult = res.result;
+      renderCleanerResult();
+      $("cleanerStatusText").textContent = "✓ Đã dọn sạch Thùng rác Google Drive.";
+    } else if (res && res.error) {
+      alert(res.error);
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔥 Dọn sạch Thùng rác";
+  }
+});
 
 if (window.pywebview && window.pywebview.api) {
   init();

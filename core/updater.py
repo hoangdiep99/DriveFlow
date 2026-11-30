@@ -7,7 +7,9 @@ import platform
 import re
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -95,12 +97,106 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: int = 8) -> d
         }
 
 
+def _download_installer_multistream(
+    final_url: str,
+    total: int,
+    part: Path,
+    streams: int = 8,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+) -> bool:
+    """Download installer using parallel HTTP Range streams. Returns False if server lacks Range support."""
+    with open(part, "wb") as f:
+        f.truncate(total)
+
+    base = total // streams
+    ranges = [
+        (i * base, (total - 1) if i == streams - 1 else ((i + 1) * base - 1))
+        for i in range(streams)
+    ]
+    prog_lock = threading.Lock()
+    downloaded = [0]
+    last_cb = [0.0]
+    range_unsupported = threading.Event()
+
+    def _fetch_segment(seg_start: int, seg_end: int) -> None:
+        cur = seg_start
+        sess = requests.Session()
+        for seg_attempt in range(3):
+            if range_unsupported.is_set():
+                return
+            try:
+                with sess.get(
+                    final_url,
+                    headers={
+                        "User-Agent": f"DriveFlow/{APP_VERSION}",
+                        "Range": f"bytes={cur}-{seg_end}",
+                    },
+                    stream=True,
+                    timeout=(10, 45),
+                ) as resp:
+                    if resp.status_code == 200:
+                        range_unsupported.set()
+                        return
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        raise RuntimeError(f"HTTP {resp.status_code}")
+                    resp.raise_for_status()
+
+                    with open(part, "r+b", buffering=256 * 1024) as f:
+                        f.seek(cur)
+                        for chunk in resp.iter_content(chunk_size=131072):
+                            if range_unsupported.is_set():
+                                return
+                            if not chunk:
+                                continue
+                            need = seg_end - cur + 1
+                            if need <= 0:
+                                break
+                            if len(chunk) > need:
+                                chunk = chunk[:need]
+                            f.write(chunk)
+                            cur += len(chunk)
+                            with prog_lock:
+                                downloaded[0] += len(chunk)
+                                now = time.monotonic()
+                                if on_progress and (
+                                    now - last_cb[0] >= 0.15 or downloaded[0] >= total
+                                ):
+                                    last_cb[0] = now
+                                    on_progress(downloaded[0], total)
+                if cur > seg_end:
+                    return
+                raise RuntimeError("Luồng tải bộ cài bị ngắt sớm.")
+            except Exception as exc:
+                maybe_enable_ipv4_fallback(exc)
+                if seg_attempt < 2 and not range_unsupported.is_set():
+                    time.sleep(0.8 * (seg_attempt + 1))
+                    continue
+                raise
+
+    with ThreadPoolExecutor(max_workers=streams) as pool:
+        futs = [pool.submit(_fetch_segment, s, e) for s, e in ranges]
+        for fut in as_completed(futs):
+            fut.result()
+
+    if range_unsupported.is_set():
+        return False
+
+    if downloaded[0] != total or part.stat().st_size != total:
+        raise RuntimeError(f"Tải bộ cài chưa đầy đủ ({downloaded[0]}/{total} byte).")
+
+    with open(part, "rb") as f:
+        if f.read(2) != b"MZ":
+            raise RuntimeError("File tải về không phải bộ cài Windows hợp lệ.")
+    return True
+
+
 def download_installer(
     url: str,
     version: str = "",
     on_progress: Optional[Callable[[int, int], None]] = None,
+    streams: int = 8,
 ) -> Path:
-    """Download the Windows Inno Setup installer to %TEMP%\\DriveFlow-Update with integrity checks."""
+    """Download the Windows Inno Setup installer to %TEMP%\\DriveFlow-Update (multi-stream when supported)."""
     update_dir = Path(tempfile.gettempdir()) / "DriveFlow-Update"
     update_dir.mkdir(parents=True, exist_ok=True)
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "", version or "latest") or "latest"
@@ -110,15 +206,43 @@ def download_installer(
     last_exc: Optional[Exception] = None
     for attempt in range(3):
         try:
+            # Resolve redirect & check if CDN supports HTTP Range multi-stream download
+            final_url = url
+            head_len = 0
+            accepts_range = False
+            try:
+                head_resp = requests.head(
+                    url,
+                    headers={"User-Agent": f"DriveFlow/{APP_VERSION}"},
+                    allow_redirects=True,
+                    timeout=10,
+                )
+                if head_resp.ok:
+                    final_url = head_resp.url or url
+                    head_len = int(head_resp.headers.get("Content-Length") or 0)
+                    accepts_range = "bytes" in (head_resp.headers.get("Accept-Ranges") or "").lower()
+            except Exception:
+                pass
+
+            if streams >= 2 and accepts_range and head_len >= 2 * 1024 * 1024:
+                if _download_installer_multistream(
+                    final_url, head_len, part, streams=streams, on_progress=on_progress
+                ):
+                    os.replace(part, dest)
+                    if on_progress:
+                        on_progress(head_len, head_len)
+                    return dest
+                part.unlink(missing_ok=True)
+
             with requests.get(
-                url,
+                final_url,
                 headers={"User-Agent": f"DriveFlow/{APP_VERSION}"},
                 stream=True,
                 allow_redirects=True,
                 timeout=(12, 60),
             ) as resp:
                 resp.raise_for_status()
-                total = int(resp.headers.get("Content-Length") or 0)
+                total = int(resp.headers.get("Content-Length") or head_len or 0)
                 downloaded = 0
                 last_cb = 0.0
                 first_two = b""

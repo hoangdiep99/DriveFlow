@@ -569,7 +569,17 @@ class AppBridge:
                     {"stage": "downloading", "percent": 0, "downloaded": 0, "total": 0, "version": version},
                 )
 
+                speed_state = [time.monotonic(), 0, 0.0]
+
                 def _on_prog(done: int, total: int) -> None:
+                    now = time.monotonic()
+                    dt = now - speed_state[0]
+                    delta = max(0, done - speed_state[1])
+                    if dt >= 0.4 and delta > 0:
+                        inst = delta / dt
+                        speed_state[2] = inst if speed_state[2] <= 0 else (0.4 * inst + 0.6 * speed_state[2])
+                        speed_state[0] = now
+                        speed_state[1] = done
                     pct = round((done / total) * 100, 1) if total > 0 else 0
                     self._emit_to_ui(
                         "update_progress",
@@ -578,6 +588,7 @@ class AppBridge:
                             "percent": min(100, pct),
                             "downloaded": done,
                             "total": total,
+                            "speed_bps": speed_state[2],
                             "version": version,
                         },
                     )

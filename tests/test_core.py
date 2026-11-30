@@ -597,6 +597,59 @@ def test_updater_prefers_windows_setup_and_builds_silent_cmd(tmp_path: Path, mon
         srv.shutdown()
         srv.server_close()
 
+    # Verify multi-stream HTTP Range download path for >2 MiB PE installer
+    from http.server import ThreadingHTTPServer
+    import re as _re
+
+    big_pe = b"MZ" + bytes((i * 19 + 5) % 256 for i in range(2_500_000))
+    ms_state = {"range_calls": 0}
+
+    class RangeSetupHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(big_pe)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+
+        def do_GET(self):
+            rng = self.headers.get("Range", "")
+            m = _re.match(r"bytes=(\d+)-(\d*)", rng)
+            if not m:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(big_pe)))
+                self.end_headers()
+                self.wfile.write(big_pe)
+                return
+            ms_state["range_calls"] += 1
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else len(big_pe) - 1
+            body = big_pe[start : end + 1]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(big_pe)}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv2 = ThreadingHTTPServer(("127.0.0.1", 0), RangeSetupHandler)
+    port2 = srv2.server_address[1]
+    t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+    t2.start()
+    try:
+        dl2 = download_installer(
+            f"http://127.0.0.1:{port2}/DriveFlow-Setup.exe",
+            version="2.6.1-ms",
+            streams=6,
+        )
+        assert ms_state["range_calls"] == 6
+        assert dl2.read_bytes() == big_pe
+        dl2.unlink(missing_ok=True)
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
 
 def test_upload_history_persistence_and_resume_across_restart(tmp_path: Path):
     from core.drive_auth import DriveAuthManager

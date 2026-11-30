@@ -203,11 +203,12 @@ function handleUpdateProgress(prog) {
   if (prog.stage === "downloading") {
     dlBtn.disabled = true;
     const pct = prog.percent || 0;
+    const spd = prog.speed_bps > 0 ? ` · ${formatSpeed(prog.speed_bps)}` : "";
     const sz =
       prog.total > 0
-        ? ` (${formatBytes(prog.downloaded)} / ${formatBytes(prog.total)})`
+        ? ` (${formatBytes(prog.downloaded)} / ${formatBytes(prog.total)}${spd})`
         : prog.downloaded > 0
-          ? ` (${formatBytes(prog.downloaded)})`
+          ? ` (${formatBytes(prog.downloaded)}${spd})`
           : "";
     textEl.textContent = `⏳ Đang tải bản cập nhật DriveFlow${ver}... ${pct}%${sz}`;
     dlBtn.textContent = `Đang tải ${pct}%...`;

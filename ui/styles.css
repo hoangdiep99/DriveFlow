@@ -1837,7 +1837,12 @@ body {
   gap: 8px;
 }
 
+.cleaner-list > * {
+  flex-shrink: 0;
+}
+
 .dup-group {
+  flex-shrink: 0;
   background: rgba(255, 255, 255, 0.025);
   border: 1px solid var(--card-border);
   border-radius: 11px;
@@ -1876,6 +1881,7 @@ body {
 }
 
 .cleaner-row {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 10px;

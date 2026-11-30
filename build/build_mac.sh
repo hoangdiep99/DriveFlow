@@ -44,8 +44,8 @@ pyinstaller --noconfirm --windowed \
 
 PLIST="dist/DriveFlow.app/Contents/Info.plist"
 if [ -f "$PLIST" ] && [ -x "/usr/libexec/PlistBuddy" ]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.6.1" "$PLIST" 2>/dev/null || \
-    /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 2.6.1" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.6.2" "$PLIST" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 2.6.2" "$PLIST"
   /usr/libexec/PlistBuddy -c "Set :NSHighResolutionCapable true" "$PLIST" 2>/dev/null || \
     /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST"
 fi

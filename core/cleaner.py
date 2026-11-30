@@ -242,7 +242,7 @@ def analyze_drive_items(
             "reclaimable_bytes": reclaimable_bytes,
         },
         "categories": list(cat_totals.values()),
-        "duplicate_groups": duplicate_groups[:150],
+        "duplicate_groups": duplicate_groups[:2000],
         "top_files": top_files,
         "top_folders": top_folders,
     }

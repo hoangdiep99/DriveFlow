@@ -1840,6 +1840,8 @@ function renderUploadJobs(jobs) {
 let cleanerResult = null;
 let cleanerView = "duplicates"; // "duplicates" | "files" | "folders"
 let cleanerSelectedIds = new Set();
+let cleanerRenderedDupCount = 0;
+const CLEANER_DUP_BATCH = 40;
 
 async function loadCleanerCachedIfAny() {
   if (cleanerResult) return;
@@ -1850,11 +1852,74 @@ async function loadCleanerCachedIfAny() {
   }
 }
 
+function getCleanerSelectedBytes() {
+  if (!cleanerResult || !cleanerSelectedIds.size) return 0;
+  let total = 0;
+  const counted = new Set();
+  const addItems = (arr) => {
+    for (const it of arr || []) {
+      if (it && cleanerSelectedIds.has(it.id) && !counted.has(it.id)) {
+        counted.add(it.id);
+        total += Number(it.size || 0);
+      }
+    }
+  };
+  for (const g of cleanerResult.duplicate_groups || []) addItems(g.items);
+  addItems(cleanerResult.top_files);
+  return total;
+}
+
 function updateCleanerSelectionButton() {
   const btn = $("cleanerTrashSelBtn");
   const count = cleanerSelectedIds.size;
-  btn.textContent = `🗑 Chuyển vào Thùng rác (${count})`;
+  const bytes = getCleanerSelectedBytes();
+  btn.textContent =
+    count > 0
+      ? `🗑 Chuyển vào Thùng rác (${count.toLocaleString("vi-VN")} · ${formatBytes(bytes)})`
+      : "🗑 Chuyển vào Thùng rác (0)";
   btn.disabled = count === 0;
+}
+
+function renderDuplicateGroupHtml(g) {
+  return `
+    <div class="dup-group">
+      <div class="dup-group-head">
+        <span><strong>${escapeHtml(g.items[0]?.name || "")}</strong> · ${g.count} bản giống hệt nhau (${formatBytes(g.size)}/file)</span>
+        <span class="dup-badge">Có thể giải phóng ${formatBytes(g.reclaimable_bytes)}</span>
+      </div>
+      ${g.items
+        .map((it) => {
+          const isKeep = it.id === g.keep_id;
+          const checked = cleanerSelectedIds.has(it.id) ? "checked" : "";
+          return `
+            <label class="cleaner-row" style="cursor:pointer;">
+              <input type="checkbox" class="cleaner-chk" data-id="${it.id}" ${checked} />
+              <div class="cleaner-row-main">
+                <div class="cleaner-row-name">${escapeHtml(it.name)}</div>
+                <div class="cleaner-row-path">${escapeHtml(it.folder_path)} · ${escapeHtml(it.modified_time || "")}</div>
+              </div>
+              ${isKeep ? `<span class="keep-badge">Nên giữ (bản gốc)</span>` : ""}
+              <span class="cleaner-row-size">${formatBytes(it.size)}</span>
+              <button class="btn-mini" onclick="event.preventDefault(); window.openCleanerLink('${escapeHtml(it.web_link)}')">Mở</button>
+            </label>`;
+        })
+        .join("")}
+    </div>`;
+}
+
+function appendDuplicateGroupBatch() {
+  const groups = cleanerResult?.duplicate_groups || [];
+  if (cleanerView !== "duplicates" || cleanerRenderedDupCount >= groups.length) return;
+  const slice = groups.slice(cleanerRenderedDupCount, cleanerRenderedDupCount + CLEANER_DUP_BATCH);
+  cleanerRenderedDupCount += slice.length;
+  $("cleanerList").insertAdjacentHTML("beforeend", slice.map(renderDuplicateGroupHtml).join(""));
+}
+
+function syncCleanerCheckboxStates() {
+  document.querySelectorAll("#cleanerList .cleaner-chk").forEach((chk) => {
+    chk.checked = cleanerSelectedIds.has(chk.dataset.id);
+  });
+  updateCleanerSelectionButton();
 }
 
 function renderCleanerResult() {
@@ -1886,7 +1951,7 @@ function renderCleanerResult() {
     ${catHtml}
     <div class="cleaner-stat-box">
       <div class="cleaner-stat-val" style="color:#fcd34d;">${formatBytes(s.reclaimable_bytes || 0)}</div>
-      <div class="cleaner-stat-lbl">Có thể dọn trùng (${s.duplicate_extra_files || 0} file)</div>
+      <div class="cleaner-stat-lbl">Có thể dọn trùng (${(s.duplicate_extra_files || 0).toLocaleString("vi-VN")} file)</div>
     </div>
     <div class="cleaner-stat-box">
       <div class="cleaner-stat-val" style="color:#ff8ea1;">${formatBytes(s.trash_bytes || 0)}</div>
@@ -1894,7 +1959,7 @@ function renderCleanerResult() {
     </div>
   `;
 
-  $("cDupCount").textContent = (cleanerResult.duplicate_groups || []).length;
+  $("cDupCount").textContent = (s.duplicate_groups_count ?? (cleanerResult.duplicate_groups || []).length).toLocaleString("vi-VN");
   $("cFilesCount").textContent = (cleanerResult.top_files || []).length;
   $("cFoldersCount").textContent = (cleanerResult.top_folders || []).length;
   $("cleanerEmptyTrashBtn").classList.toggle("hidden", !(s.trash_bytes > 0));
@@ -1906,40 +1971,16 @@ function renderCleanerResult() {
   updateCleanerSelectionButton();
 
   const listEl = $("cleanerList");
+  listEl.scrollTop = 0;
   if (cleanerView === "duplicates") {
     const groups = cleanerResult.duplicate_groups || [];
+    cleanerRenderedDupCount = 0;
     if (!groups.length) {
       listEl.innerHTML = `<div class="empty-state">🎉 Tuyệt vời! Không phát hiện file trùng lặp nào (theo MD5) trên Drive của bạn.</div>`;
       return;
     }
-    listEl.innerHTML = groups
-      .map(
-        (g) => `
-        <div class="dup-group">
-          <div class="dup-group-head">
-            <span><strong>${escapeHtml(g.items[0]?.name || "")}</strong> · ${g.count} bản giống hệt nhau (${formatBytes(g.size)}/file)</span>
-            <span class="dup-badge">Có thể giải phóng ${formatBytes(g.reclaimable_bytes)}</span>
-          </div>
-          ${g.items
-            .map((it) => {
-              const isKeep = it.id === g.keep_id;
-              const checked = cleanerSelectedIds.has(it.id) ? "checked" : "";
-              return `
-                <label class="cleaner-row" style="cursor:pointer;">
-                  <input type="checkbox" class="cleaner-chk" data-id="${it.id}" ${checked} />
-                  <div class="cleaner-row-main">
-                    <div class="cleaner-row-name">${escapeHtml(it.name)}</div>
-                    <div class="cleaner-row-path">${escapeHtml(it.folder_path)} · ${escapeHtml(it.modified_time || "")}</div>
-                  </div>
-                  ${isKeep ? `<span class="keep-badge">Nên giữ (bản gốc)</span>` : ""}
-                  <span class="cleaner-row-size">${formatBytes(it.size)}</span>
-                  <button class="btn-mini" onclick="event.preventDefault(); window.openCleanerLink('${escapeHtml(it.web_link)}')">Mở</button>
-                </label>`;
-            })
-            .join("")}
-        </div>`
-      )
-      .join("");
+    listEl.innerHTML = "";
+    appendDuplicateGroupBatch();
   } else if (cleanerView === "files") {
     const files = cleanerResult.top_files || [];
     if (!files.length) {
@@ -2032,6 +2073,13 @@ window.openCleanerFolderInExplorer = (id, name) => {
   switchTab("explorer", true);
 };
 
+$("cleanerList").addEventListener("scroll", () => {
+  const el = $("cleanerList");
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 280) {
+    appendDuplicateGroupBatch();
+  }
+});
+
 $("cleanerList").addEventListener("change", (e) => {
   if (e.target && e.target.classList.contains("cleaner-chk")) {
     const id = e.target.dataset.id;
@@ -2069,12 +2117,12 @@ $("cleanerAutoSelectBtn").addEventListener("click", () => {
       if (it.id !== g.keep_id) cleanerSelectedIds.add(it.id);
     });
   });
-  renderCleanerResult();
+  syncCleanerCheckboxStates();
 });
 
 $("cleanerClearSelBtn").addEventListener("click", () => {
   cleanerSelectedIds.clear();
-  renderCleanerResult();
+  syncCleanerCheckboxStates();
 });
 
 $("cleanerTrashSelBtn").addEventListener("click", async () => {

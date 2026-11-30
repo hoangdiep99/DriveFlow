@@ -73,8 +73,81 @@ def pick_mirror_url(
     return f"{mirror_base.rstrip('/')}/{tag}/{filename}"
 
 
-def check_for_updates(current_version: str = APP_VERSION, timeout: int = 8) -> dict[str, Any]:
-    """Query GitHub latest release and return update info."""
+def _build_update_info(
+    latest_tag: str,
+    current_version: str,
+    assets: list[dict[str, Any]],
+    html_url: str = LANDING_PAGE_URL,
+    notes: str = "",
+) -> dict[str, Any]:
+    """Assemble standardized update payload choosing R2 mirror primary and GitHub fallback."""
+    has_update = bool(latest_tag) and is_newer_version(latest_tag, current_version)
+    github_url = pick_download_url(assets, html_url or LANDING_PAGE_URL)
+    r2_url = pick_mirror_url(assets, latest_tag)
+    download_url = r2_url or github_url
+    can_auto_install = (
+        platform.system() == "Windows" and download_url.lower().endswith("-setup.exe")
+    )
+    return {
+        "ok": True,
+        "has_update": has_update,
+        "current_version": current_version,
+        "latest_version": latest_tag.lstrip("v"),
+        "tag": latest_tag,
+        "download_url": download_url,
+        "fallback_url": github_url,
+        "can_auto_install": can_auto_install,
+        "page_url": LANDING_PAGE_URL,
+        "notes": notes[:300],
+    }
+
+
+def _check_r2_manifest(current_version: str, timeout: int = 5) -> dict[str, Any]:
+    """Check lightweight R2 latest/version.json manifest (no API rate limit, APAC edge latency)."""
+    if not R2_MIRROR_BASE:
+        return {"ok": False, "has_update": False, "current_version": current_version}
+    manifest_url = f"{R2_MIRROR_BASE.rstrip('/')}/latest/version.json"
+    try:
+        resp = requests.get(
+            manifest_url,
+            headers={
+                "User-Agent": f"DriveFlow/{current_version}",
+                "Cache-Control": "no-cache",
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return {"ok": False, "has_update": False, "current_version": current_version}
+        data = resp.json()
+        latest_tag = str(data.get("tag") or "").strip()
+        if not latest_tag and data.get("version"):
+            latest_tag = f"v{str(data['version']).lstrip('v')}"
+        if not latest_tag:
+            return {"ok": False, "has_update": False, "current_version": current_version}
+        raw_assets = data.get("assets") or []
+        assets = [
+            {
+                "name": a.get("name", ""),
+                "browser_download_url": (
+                    f"https://github.com/{GITHUB_REPO}/releases/download/{latest_tag}/{a.get('name', '')}"
+                ),
+            }
+            for a in raw_assets
+            if a.get("name")
+        ]
+        return _build_update_info(latest_tag, current_version, assets)
+    except Exception as exc:
+        maybe_enable_ipv4_fallback(exc)
+        return {
+            "ok": False,
+            "has_update": False,
+            "current_version": current_version,
+            "error": str(exc),
+        }
+
+
+def _check_github_latest(current_version: str, timeout: int = 8) -> dict[str, Any]:
+    """Query GitHub latest release API."""
     api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
     try:
         resp = requests.get(
@@ -86,26 +159,14 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: int = 8) -> d
             return {"ok": False, "has_update": False, "current_version": current_version}
         data = resp.json()
         latest_tag = data.get("tag_name") or ""
-        has_update = is_newer_version(latest_tag, current_version)
         assets = data.get("assets") or []
-        github_url = pick_download_url(assets, data.get("html_url") or LANDING_PAGE_URL)
-        r2_url = pick_mirror_url(assets, latest_tag)
-        download_url = r2_url or github_url
-        can_auto_install = (
-            platform.system() == "Windows" and download_url.lower().endswith("-setup.exe")
+        return _build_update_info(
+            latest_tag,
+            current_version,
+            assets,
+            html_url=data.get("html_url") or LANDING_PAGE_URL,
+            notes=data.get("body") or "",
         )
-        return {
-            "ok": True,
-            "has_update": has_update,
-            "current_version": current_version,
-            "latest_version": latest_tag.lstrip("v"),
-            "tag": latest_tag,
-            "download_url": download_url,
-            "fallback_url": github_url,
-            "can_auto_install": can_auto_install,
-            "page_url": LANDING_PAGE_URL,
-            "notes": (data.get("body") or "")[:300],
-        }
     except Exception as exc:
         maybe_enable_ipv4_fallback(exc)
         return {
@@ -114,6 +175,23 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: int = 8) -> d
             "current_version": current_version,
             "error": str(exc),
         }
+
+
+def check_for_updates(
+    current_version: str = APP_VERSION,
+    timeout: int = 8,
+    prefer_r2_only: bool = False,
+) -> dict[str, Any]:
+    """Query R2 manifest first (fast & rate-limit free), falling back to GitHub Releases API."""
+    r2_info = _check_r2_manifest(current_version, timeout=min(timeout, 5))
+    if r2_info.get("ok") and (r2_info.get("has_update") or prefer_r2_only):
+        return r2_info
+
+    gh_info = _check_github_latest(current_version, timeout=timeout)
+    if gh_info.get("ok") and (gh_info.get("has_update") or not r2_info.get("ok")):
+        return gh_info
+
+    return r2_info if r2_info.get("ok") else gh_info
 
 
 class StallError(RuntimeError):

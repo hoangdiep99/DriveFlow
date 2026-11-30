@@ -974,3 +974,72 @@ def test_storage_cleaner_persists_cache_across_restart(tmp_path: Path):
     c3.clear_cache()
     assert not cache_file.exists()
     assert c3.get_last_result() is None
+
+
+def test_check_for_updates_r2_fast_and_github_fallback(monkeypatch):
+    import platform as plat
+    import requests as _req
+    from core import updater
+
+    monkeypatch.setattr(plat, "system", lambda: "Windows")
+    seen_urls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, data: dict):
+            self.status_code = status_code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    def fake_get_r2_ok(url, headers=None, timeout=5):
+        seen_urls.append(url)
+        if "version.json" in url:
+            return FakeResp(
+                200,
+                {
+                    "tag": "v2.6.5",
+                    "version": "2.6.5",
+                    "assets": [{"name": "DriveFlow-Setup.exe", "size": 27000000}],
+                },
+            )
+        raise AssertionError(f"Should not hit GitHub API when R2 has update: {url}")
+
+    monkeypatch.setattr(_req, "get", fake_get_r2_ok)
+    info = updater.check_for_updates("2.6.4", prefer_r2_only=True)
+    assert info["ok"] is True
+    assert info["has_update"] is True
+    assert info["latest_version"] == "2.6.5"
+    assert info["download_url"].startswith(updater.R2_MIRROR_BASE)
+    assert "github.com" in info["fallback_url"]
+    assert info["can_auto_install"] is True
+    assert len(seen_urls) == 1
+
+    # When R2 fails, fall back cleanly to GitHub Releases API
+    seen_urls.clear()
+
+    def fake_get_fallback(url, headers=None, timeout=5):
+        seen_urls.append(url)
+        if "version.json" in url:
+            return FakeResp(503, {})
+        return FakeResp(
+            200,
+            {
+                "tag_name": "v2.6.6",
+                "html_url": "https://github.com/hoangdiep99/DriveFlow/releases/tag/v2.6.6",
+                "assets": [
+                    {
+                        "name": "DriveFlow-Setup.exe",
+                        "browser_download_url": "https://github.com/hoangdiep99/DriveFlow/releases/download/v2.6.6/DriveFlow-Setup.exe",
+                    }
+                ],
+                "body": "Notes",
+            },
+        )
+
+    monkeypatch.setattr(_req, "get", fake_get_fallback)
+    fb = updater.check_for_updates("2.6.5", prefer_r2_only=True)
+    assert fb["ok"] is True
+    assert fb["has_update"] is True
+    assert fb["latest_version"] == "2.6.6"
+    assert len(seen_urls) == 2

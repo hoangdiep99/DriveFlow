@@ -42,6 +42,8 @@ let lastUploadJobsSig = "";
 let expTreeLoaded = false;
 let isExpTrashView = false;
 let pendingUpdateInfo = null;
+let dismissedUpdateTag = "";
+let lastFocusUpdateCheck = 0;
 let treeChildrenMap = {};
 let treeExpanded = new Set(["root"]);
 let treeRootName = "Drive của tôi";
@@ -182,8 +184,9 @@ window.onBackendEvent = function (type, payload) {
   }
 };
 
-function showUpdateBanner(info) {
+function showUpdateBanner(info, force = false) {
   if (!info || !info.has_update) return;
+  if (!force && info.tag && dismissedUpdateTag === info.tag) return;
   pendingUpdateInfo = info;
   const dlBtn = $("updateDownloadBtn");
   dlBtn.disabled = false;
@@ -1616,7 +1619,20 @@ $("updateWebBtn").addEventListener("click", () => {
   );
 });
 $("updateDismissBtn").addEventListener("click", () => {
+  if (pendingUpdateInfo?.tag) dismissedUpdateTag = pendingUpdateInfo.tag;
   $("updateBanner").classList.add("hidden");
+});
+function triggerFocusUpdateCheck() {
+  const now = Date.now();
+  if (now - lastFocusUpdateCheck < 45000) return;
+  lastFocusUpdateCheck = now;
+  if (window.pywebview?.api?.check_updates_quiet) {
+    window.pywebview.api.check_updates_quiet();
+  }
+}
+window.addEventListener("focus", triggerFocusUpdateCheck);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) triggerFocusUpdateCheck();
 });
 $("checkUpdateBtn").addEventListener("click", async () => {
   const btn = $("checkUpdateBtn");
@@ -1626,7 +1642,7 @@ $("checkUpdateBtn").addEventListener("click", async () => {
   try {
     const res = await window.pywebview.api.check_updates();
     if (res && res.has_update) {
-      showUpdateBanner(res);
+      showUpdateBanner(res, true);
       const actionHint = res.can_auto_install ? 'Bấm "⚡ Cập nhật ngay"' : 'Bấm "Tải bản mới"';
       alert(`Đã có bản mới DriveFlow v${res.latest_version}! ${actionHint} trên thanh thông báo để tự động cập nhật.`);
     } else if (res && res.ok) {

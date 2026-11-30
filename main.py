@@ -26,7 +26,7 @@ from core.config import APP_NAME, APP_VERSION, load_settings, save_settings
 from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
-from core.notifier import trigger_power_action
+from core.notifier import notify_desktop, trigger_power_action
 from core.updater import check_for_updates, download_installer, launch_windows_installer
 from core.uploader import VIRTUAL_ROOTS, DriveExplorer, UploadManager
 
@@ -71,6 +71,9 @@ class AppBridge:
         )
         self._current_exp_folder_id = "root"
         self._current_exp_folder_name = "My Drive"
+        self._notified_update_tag = ""
+        self._last_update_check_ts = 0.0
+        self._update_check_lock = threading.Lock()
 
     def _set_window(self, window: webview.Window) -> None:
         self._window = window
@@ -531,11 +534,34 @@ class AppBridge:
     def explorer_download_item(self, item_id: str) -> dict[str, Any]:
         return self.add_links(item_id)
 
+    def perform_update_check(
+        self, prefer_r2_only: bool = False, notify_toast: bool = True
+    ) -> dict[str, Any]:
+        with self._update_check_lock:
+            self._last_update_check_ts = time.monotonic()
+            info = check_for_updates(APP_VERSION, prefer_r2_only=prefer_r2_only)
+            if info.get("has_update") and not self._updating:
+                self._emit_to_ui("update_available", info)
+                tag = info.get("tag") or ""
+                if notify_toast and tag and tag != self._notified_update_tag:
+                    self._notified_update_tag = tag
+                    notify_desktop(
+                        f"DriveFlow đã có bản mới v{info.get('latest_version', '')}",
+                        "Mở DriveFlow và bấm Cập nhật ngay để nâng cấp.",
+                    )
+            return info
+
     def check_updates(self) -> dict[str, Any]:
-        info = check_for_updates(APP_VERSION)
-        if info.get("has_update"):
-            self._emit_to_ui("update_available", info)
-        return info
+        return self.perform_update_check(prefer_r2_only=False, notify_toast=False)
+
+    def check_updates_quiet(self) -> dict[str, Any]:
+        if self._updating or (time.monotonic() - self._last_update_check_ts < 45.0):
+            return {"ok": True, "skipped": True}
+        threading.Thread(
+            target=lambda: self.perform_update_check(prefer_r2_only=True, notify_toast=True),
+            daemon=True,
+        ).start()
+        return {"ok": True, "started": True}
 
     def get_active_transfers_count(self) -> int:
         dl_active = sum(
@@ -968,15 +994,32 @@ def main() -> None:
         except Exception:
             pass
 
-        def _bg_update_check() -> None:
+        def _bg_update_loop() -> None:
             time.sleep(2.5)
-            info = check_for_updates(APP_VERSION)
-            if info.get("has_update"):
-                bridge._emit_to_ui("update_available", info)
+            cycle = 0
+            while not bridge._force_quit:
+                try:
+                    bridge.perform_update_check(
+                        prefer_r2_only=(cycle % 10 != 0),
+                        notify_toast=True,
+                    )
+                except Exception:
+                    pass
+                cycle += 1
+                # Wait in 5s slices so shutdown exits promptly
+                for _ in range(36):
+                    if bridge._force_quit:
+                        return
+                    time.sleep(5)
 
-        threading.Thread(target=_bg_update_check, daemon=True).start()
+        threading.Thread(target=_bg_update_loop, daemon=True).start()
+
+    def on_shown() -> None:
+        bridge.check_updates_quiet()
 
     window.events.loaded += on_loaded
+    if hasattr(window.events, "shown"):
+        window.events.shown += on_shown
     window.events.resized += on_resized
     window.events.moved += on_moved
     window.events.closing += on_closing

@@ -1592,11 +1592,17 @@ $("updateDownloadBtn").addEventListener("click", async () => {
     }
     const res = await window.pywebview.api.start_auto_update(
       pendingUpdateInfo.download_url,
-      pendingUpdateInfo.latest_version || ""
+      pendingUpdateInfo.latest_version || "",
+      pendingUpdateInfo.fallback_url || ""
     );
     if (res && !res.ok && res.error) alert(res.error);
   } else {
-    window.pywebview.api.open_external_url(pendingUpdateInfo.download_url);
+    const res = await window.pywebview.api.start_auto_update(
+      pendingUpdateInfo.download_url,
+      pendingUpdateInfo.latest_version || "",
+      pendingUpdateInfo.fallback_url || ""
+    );
+    if (res && !res.ok && res.error) alert(res.error);
   }
 });
 $("updateWebBtn").addEventListener("click", () => {

@@ -609,12 +609,20 @@ def test_updater_prefers_windows_setup_and_builds_silent_cmd(tmp_path: Path, mon
             pass
 
         def do_HEAD(self):
+            if self.path == "/missing":
+                self.send_response(404)
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Length", str(len(big_pe)))
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
 
         def do_GET(self):
+            if self.path == "/missing":
+                self.send_response(404)
+                self.end_headers()
+                return
             rng = self.headers.get("Range", "")
             m = _re.match(r"bytes=(\d+)-(\d*)", rng)
             if not m:
@@ -646,6 +654,16 @@ def test_updater_prefers_windows_setup_and_builds_silent_cmd(tmp_path: Path, mon
         assert ms_state["range_calls"] == 6
         assert dl2.read_bytes() == big_pe
         dl2.unlink(missing_ok=True)
+
+        # Verify R2 404 cleanly falls back to fallback_url in <1s
+        dl_fb = download_installer(
+            f"http://127.0.0.1:{port2}/missing",
+            version="2.6.2-fb",
+            fallback_url=f"http://127.0.0.1:{port2}/DriveFlow-Setup.exe",
+            streams=4,
+        )
+        assert dl_fb.read_bytes() == big_pe
+        dl_fb.unlink(missing_ok=True)
     finally:
         srv2.shutdown()
         srv2.server_close()

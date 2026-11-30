@@ -19,6 +19,7 @@ from core.config import APP_VERSION, format_network_error_vi, maybe_enable_ipv4_
 
 GITHUB_REPO = "hoangdiep99/DriveFlow"
 LANDING_PAGE_URL = "https://hoangdiep99.github.io/DriveFlow/"
+R2_MIRROR_BASE = "https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev"
 
 
 def parse_version(tag: str) -> tuple[int, ...]:
@@ -57,6 +58,19 @@ def pick_download_url(assets: list[dict[str, Any]], fallback_url: str = LANDING_
     return fallback_url
 
 
+def pick_mirror_url(
+    assets: list[dict[str, Any]], tag: str, mirror_base: str = R2_MIRROR_BASE
+) -> str:
+    """Return Cloudflare R2 mirror URL matching the best asset for this OS/arch, or empty string."""
+    if not mirror_base or not tag:
+        return ""
+    gh_url = pick_download_url(assets, fallback_url="")
+    if not gh_url:
+        return ""
+    filename = gh_url.rsplit("/", 1)[-1]
+    return f"{mirror_base.rstrip('/')}/{tag}/{filename}"
+
+
 def check_for_updates(current_version: str = APP_VERSION, timeout: int = 8) -> dict[str, Any]:
     """Query GitHub latest release and return update info."""
     api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -72,7 +86,9 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: int = 8) -> d
         latest_tag = data.get("tag_name") or ""
         has_update = is_newer_version(latest_tag, current_version)
         assets = data.get("assets") or []
-        download_url = pick_download_url(assets, data.get("html_url") or LANDING_PAGE_URL)
+        github_url = pick_download_url(assets, data.get("html_url") or LANDING_PAGE_URL)
+        r2_url = pick_mirror_url(assets, latest_tag)
+        download_url = r2_url or github_url
         can_auto_install = (
             platform.system() == "Windows" and download_url.lower().endswith("-setup.exe")
         )
@@ -83,6 +99,7 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: int = 8) -> d
             "latest_version": latest_tag.lstrip("v"),
             "tag": latest_tag,
             "download_url": download_url,
+            "fallback_url": github_url,
             "can_auto_install": can_auto_install,
             "page_url": LANDING_PAGE_URL,
             "notes": (data.get("body") or "")[:300],
@@ -195,93 +212,104 @@ def download_installer(
     version: str = "",
     on_progress: Optional[Callable[[int, int], None]] = None,
     streams: int = 8,
+    fallback_url: str = "",
 ) -> Path:
-    """Download the Windows Inno Setup installer to %TEMP%\\DriveFlow-Update (multi-stream when supported)."""
+    """Download the Windows Inno Setup installer (trying R2 mirror first, auto-falling back to GitHub)."""
     update_dir = Path(tempfile.gettempdir()) / "DriveFlow-Update"
     update_dir.mkdir(parents=True, exist_ok=True)
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "", version or "latest") or "latest"
     dest = update_dir / f"DriveFlow-Setup-{safe_ver}.exe"
     part = dest.with_suffix(".exe.part")
 
+    candidate_urls = [u for u in (url, fallback_url) if u]
     last_exc: Optional[Exception] = None
-    for attempt in range(3):
-        try:
-            # Resolve redirect & check if CDN supports HTTP Range multi-stream download
-            final_url = url
-            head_len = 0
-            accepts_range = False
-            try:
-                head_resp = requests.head(
-                    url,
-                    headers={"User-Agent": f"DriveFlow/{APP_VERSION}"},
-                    allow_redirects=True,
-                    timeout=10,
-                )
-                if head_resp.ok:
-                    final_url = head_resp.url or url
-                    head_len = int(head_resp.headers.get("Content-Length") or 0)
-                    accepts_range = "bytes" in (head_resp.headers.get("Accept-Ranges") or "").lower()
-            except Exception:
-                pass
 
-            if streams >= 2 and accepts_range and head_len >= 2 * 1024 * 1024:
-                if _download_installer_multistream(
-                    final_url, head_len, part, streams=streams, on_progress=on_progress
-                ):
+    for cand_url in candidate_urls:
+        max_attempts = 2 if (len(candidate_urls) > 1 and cand_url == url) else 3
+        for attempt in range(max_attempts):
+            try:
+                # Resolve redirect & check if CDN supports HTTP Range multi-stream download
+                final_url = cand_url
+                head_len = 0
+                accepts_range = False
+                try:
+                    head_resp = requests.head(
+                        cand_url,
+                        headers={"User-Agent": f"DriveFlow/{APP_VERSION}"},
+                        allow_redirects=True,
+                        timeout=10,
+                    )
+                    if head_resp.status_code == 404 and cand_url != candidate_urls[-1]:
+                        raise RuntimeError("HTTP 404")
+                    if head_resp.ok:
+                        final_url = head_resp.url or cand_url
+                        head_len = int(head_resp.headers.get("Content-Length") or 0)
+                        accepts_range = "bytes" in (head_resp.headers.get("Accept-Ranges") or "").lower()
+                except RuntimeError:
+                    raise
+                except Exception:
+                    pass
+
+                if streams >= 2 and accepts_range and head_len >= 2 * 1024 * 1024:
+                    if _download_installer_multistream(
+                        final_url, head_len, part, streams=streams, on_progress=on_progress
+                    ):
+                        os.replace(part, dest)
+                        if on_progress:
+                            on_progress(head_len, head_len)
+                        return dest
+                    part.unlink(missing_ok=True)
+
+                with requests.get(
+                    final_url,
+                    headers={"User-Agent": f"DriveFlow/{APP_VERSION}"},
+                    stream=True,
+                    allow_redirects=True,
+                    timeout=(12, 60),
+                ) as resp:
+                    resp.raise_for_status()
+                    total = int(resp.headers.get("Content-Length") or head_len or 0)
+                    downloaded = 0
+                    last_cb = 0.0
+                    first_two = b""
+
+                    with open(part, "wb", buffering=512 * 1024) as f:
+                        for chunk in resp.iter_content(chunk_size=131072):
+                            if not chunk:
+                                continue
+                            if len(first_two) < 2:
+                                first_two += chunk[: 2 - len(first_two)]
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            now = time.monotonic()
+                            if on_progress and (now - last_cb >= 0.15 or (total and downloaded >= total)):
+                                last_cb = now
+                                on_progress(downloaded, total)
+
+                    if first_two != b"MZ":
+                        part.unlink(missing_ok=True)
+                        raise RuntimeError("File tải về không phải bộ cài Windows hợp lệ.")
+                    if total > 0 and downloaded != total:
+                        part.unlink(missing_ok=True)
+                        raise RuntimeError(f"Tải bộ cài chưa đầy đủ ({downloaded}/{total} byte).")
+
                     os.replace(part, dest)
                     if on_progress:
-                        on_progress(head_len, head_len)
+                        on_progress(downloaded, total or downloaded)
                     return dest
+            except Exception as exc:
+                last_exc = exc
                 part.unlink(missing_ok=True)
-
-            with requests.get(
-                final_url,
-                headers={"User-Agent": f"DriveFlow/{APP_VERSION}"},
-                stream=True,
-                allow_redirects=True,
-                timeout=(12, 60),
-            ) as resp:
-                resp.raise_for_status()
-                total = int(resp.headers.get("Content-Length") or head_len or 0)
-                downloaded = 0
-                last_cb = 0.0
-                first_two = b""
-
-                with open(part, "wb", buffering=512 * 1024) as f:
-                    for chunk in resp.iter_content(chunk_size=131072):
-                        if not chunk:
-                            continue
-                        if len(first_two) < 2:
-                            first_two += chunk[: 2 - len(first_two)]
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        now = time.monotonic()
-                        if on_progress and (now - last_cb >= 0.15 or (total and downloaded >= total)):
-                            last_cb = now
-                            on_progress(downloaded, total)
-
-                if first_two != b"MZ":
-                    part.unlink(missing_ok=True)
-                    raise RuntimeError("File tải về không phải bộ cài Windows hợp lệ.")
-                if total > 0 and downloaded != total:
-                    part.unlink(missing_ok=True)
-                    raise RuntimeError(f"Tải bộ cài chưa đầy đủ ({downloaded}/{total} byte).")
-
-                os.replace(part, dest)
-                if on_progress:
-                    on_progress(downloaded, total or downloaded)
-                return dest
-        except Exception as exc:
-            last_exc = exc
-            part.unlink(missing_ok=True)
-            maybe_enable_ipv4_fallback(exc)
-            if attempt < 2:
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            raise RuntimeError(format_network_error_vi(exc)) from exc
+                maybe_enable_ipv4_fallback(exc)
+                # Fast-fail to fallback URL if primary R2 returns 404
+                if "404" in str(exc) and cand_url != candidate_urls[-1]:
+                    break
+                if attempt < max_attempts - 1:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
 
     assert last_exc is not None
-    raise last_exc
+    raise RuntimeError(format_network_error_vi(last_exc)) from last_exc
 
 
 def build_installer_command(installer_path: Path, autostart_enabled: bool = True) -> list[str]:

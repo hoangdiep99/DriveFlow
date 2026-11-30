@@ -549,13 +549,26 @@ class AppBridge:
         )
         return dl_active + up_active
 
-    def start_auto_update(self, download_url: str, version: str = "") -> dict[str, Any]:
-        if not download_url:
+    def start_auto_update(
+        self, download_url: str, version: str = "", fallback_url: str = ""
+    ) -> dict[str, Any]:
+        if not download_url and not fallback_url:
             return {"ok": False, "error": "Không tìm thấy link tải bản cập nhật."}
 
-        # macOS or non-installer asset: open in default browser
-        if platform.system() != "Windows" or not download_url.lower().endswith("-setup.exe"):
-            self.open_external_url(download_url)
+        target_url = download_url or fallback_url
+        # macOS or non-installer asset: prefer reachable R2 mirror, else fallback GitHub URL in browser
+        if platform.system() != "Windows" or not target_url.lower().endswith("-setup.exe"):
+            open_url = target_url
+            if download_url and fallback_url and download_url != fallback_url:
+                try:
+                    import requests as _req
+
+                    hr = _req.head(download_url, allow_redirects=True, timeout=3)
+                    if not hr.ok:
+                        open_url = fallback_url
+                except Exception:
+                    open_url = fallback_url
+            self.open_external_url(open_url)
             return {"ok": True, "mode": "browser"}
 
         if self._updating:
@@ -593,7 +606,12 @@ class AppBridge:
                         },
                     )
 
-                installer_path = download_installer(download_url, version=version, on_progress=_on_prog)
+                installer_path = download_installer(
+                    target_url,
+                    version=version,
+                    on_progress=_on_prog,
+                    fallback_url=fallback_url,
+                )
                 self._emit_to_ui(
                     "update_progress",
                     {"stage": "installing", "percent": 100, "version": version},

@@ -6,11 +6,13 @@ import json
 import os
 import platform
 import re
+import socket
+import threading
 from pathlib import Path
 from typing import Any
 
 APP_NAME = "DriveFlow"
-APP_VERSION = "2.4.4"
+APP_VERSION = "2.4.5"
 
 SPEED_WORKERS = {
     "auto": 6,
@@ -130,6 +132,8 @@ def load_settings() -> dict[str, Any]:
         "exp_sort_dir": "asc",
         "logs_expanded": False,
         "upload_panel_height": 210,
+        "exp_last_stack": [{"id": "root", "name": "My Drive"}],
+        "exp_last_account": "",
     }
     if cfg_file.exists():
         try:
@@ -189,3 +193,54 @@ def format_duration_vi(seconds: float) -> str:
     if hours > 0:
         return f"{hours}g {mins:02d}p" if mins > 0 else f"{hours}g"
     return f"{mins}p {secs:02d}s" if secs > 0 else f"{mins}p"
+
+
+_IPV4_LOCK = threading.Lock()
+_IPV4_FORCED = False
+
+
+def maybe_enable_ipv4_fallback(exc: BaseException) -> bool:
+    """
+    If a network error indicates a broken IPv6 route (e.g. Windows WinError 10060 / ConnectTimeout),
+    switch urllib3/requests to IPv4-only once for the remainder of the process.
+    Returns True on the first transition so callers can log a single notice.
+    """
+    global _IPV4_FORCED
+    msg = str(exc).lower()
+    is_connect_timeout = any(
+        needle in msg
+        for needle in (
+            "10060",
+            "10065",
+            "connecttimeout",
+            "timed out",
+            "network is unreachable",
+            "host is unreachable",
+        )
+    )
+    if not is_connect_timeout:
+        return False
+    with _IPV4_LOCK:
+        if _IPV4_FORCED:
+            return False
+        try:
+            import urllib3.util.connection as urllib3_cn
+
+            urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+            _IPV4_FORCED = True
+            return True
+        except Exception:
+            return False
+
+
+def format_network_error_vi(exc: BaseException) -> str:
+    """Return a concise, human-friendly Vietnamese error message for common socket errors."""
+    raw = str(exc)
+    low = raw.lower()
+    if "10060" in low or "connecttimeout" in low or "timed out" in low:
+        return "Quá thời gian kết nối tới Google Drive (WinError 10060). Hãy bấm 'Thử lại' hoặc kiểm tra mạng/VPN."
+    if "10054" in low or "connection aborted" in low or "remotedisconnected" in low:
+        return "Kết nối tới Google Drive bị ngắt đột ngột. Hãy bấm 'Thử lại' để tiếp tục."
+    if "11001" in low or "getaddrinfo failed" in low or "name resolution" in low:
+        return "Không phân giải được tên miền Google Drive (kiểm tra kết nối Internet / DNS)."
+    return raw

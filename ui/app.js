@@ -343,8 +343,9 @@ function renderJobs(jobs) {
           <button class="btn-cancel" onclick="cancelJob('${job.job_id}')">Huỷ</button>
         `;
       } else {
+        const retryLabel = job.failed_files > 0 ? "Tải lại lỗi" : "Thử lại";
         actions = `
-          ${job.can_retry_failed ? `<button class="btn-resume" onclick="retryFailed('${job.job_id}')">Tải lại lỗi</button>` : ""}
+          ${job.can_retry_failed ? `<button class="btn-resume" onclick="retryFailed('${job.job_id}')">${retryLabel}</button>` : ""}
           ${job.status === "done" ? `<button class="icon-action-btn" title="Mở thư mục" onclick="openFolder('${escapeHtml(job.output_path).replace(/\\/g, "\\\\")}')">📁</button>` : ""}
           <button class="icon-action-btn" title="Xoá khỏi danh sách" onclick="removeJob('${job.job_id}')">×</button>
         `;
@@ -520,7 +521,15 @@ function persistUiState(patch) {
   }
 }
 
-function switchTab(target, save = true) {
+function persistExplorerLocation() {
+  if (!Array.isArray(expStack) || !expStack.length) return;
+  persistUiState({
+    exp_last_stack: expStack.map((c) => ({ id: String(c.id || "root"), name: String(c.name || "My Drive") })),
+    exp_last_account: lastAuthEmail || "",
+  });
+}
+
+function switchTab(target, save = true, isInitialRestore = false) {
   const activeTab = target === "explorer" ? "explorer" : "download";
   document.querySelectorAll(".mode-tab").forEach((t) => {
     t.classList.toggle("active", t.dataset.tab === activeTab);
@@ -535,7 +544,7 @@ function switchTab(target, save = true) {
     if (!expTreeLoaded) {
       initExplorerTreeAndQuota();
     }
-    loadExplorer(cur.id, "");
+    loadExplorer(cur.id, "", { fallbackToRoot: isInitialRestore });
   }
 }
 
@@ -591,7 +600,7 @@ async function init() {
   renderJobs(state.jobs || []);
   renderUploadJobs(state.upload_jobs || []);
 
-  // Restore saved UI state (view mode, sort, logs open/closed, active tab)
+  // Restore saved UI state (view mode, sort, logs open/closed, last Explorer folder, active tab)
   if (currentSettings.exp_view_mode) expViewMode = currentSettings.exp_view_mode;
   if (currentSettings.exp_sort_by) expSortBy = currentSettings.exp_sort_by;
   if (currentSettings.exp_sort_dir) expSortDir = currentSettings.exp_sort_dir;
@@ -600,8 +609,21 @@ async function init() {
     const h = Math.max(110, Math.min(600, Number(currentSettings.upload_panel_height)));
     $("uploadQueueCard").style.height = `${h}px`;
   }
+  const savedStack = currentSettings.exp_last_stack;
+  const savedAcct = currentSettings.exp_last_account || "";
+  if (
+    Array.isArray(savedStack) &&
+    savedStack.length > 0 &&
+    savedStack.every((c) => c && typeof c.id === "string" && typeof c.name === "string") &&
+    (!savedAcct || !lastAuthEmail || savedAcct === lastAuthEmail)
+  ) {
+    expStack = savedStack.map((c) => ({ id: c.id, name: c.name }));
+    expStack.slice(0, -1).forEach((c) => {
+      if (c.id && c.id !== "__trash__") treeExpanded.add(c.id);
+    });
+  }
   setLogsExpanded(Boolean(currentSettings.logs_expanded), false);
-  switchTab(currentSettings.active_tab || "download", false);
+  switchTab(currentSettings.active_tab || "download", false, true);
 }
 
 $("addBtn").addEventListener("click", addLinks);
@@ -779,7 +801,10 @@ async function initExplorerTreeAndQuota() {
   if (qRes && qRes.ok) {
     const info = qRes.info;
     treeRootName = `Drive của tôi [${info.user_name}]`;
-    expStack[0].name = treeRootName;
+    if (expStack[0] && expStack[0].id === "root") {
+      expStack[0].name = treeRootName;
+      renderBreadcrumbs();
+    }
     const freeStr = info.free_bytes ? `${(info.free_bytes / (1024 ** 3)).toFixed(2)} GB trống` : "Không giới hạn";
     $("expQuotaText").textContent = `${expItemsCache.length} mục · ${freeStr}`;
   } else {
@@ -792,6 +817,17 @@ async function initExplorerTreeAndQuota() {
   const tRes = await window.pywebview.api.explorer_tree_children("root");
   if (tRes && tRes.ok) {
     treeChildrenMap["root"] = tRes.folders;
+  }
+  // Preload children for any expanded ancestors of the restored folder path
+  for (const crumb of expStack.slice(0, -1)) {
+    if (!crumb.id || crumb.id === "root" || crumb.id === "__trash__") continue;
+    treeExpanded.add(crumb.id);
+    if (!treeChildrenMap[crumb.id]) {
+      const subRes = await window.pywebview.api.explorer_tree_children(crumb.id);
+      if (subRes && subRes.ok) {
+        treeChildrenMap[crumb.id] = subRes.folders;
+      }
+    }
   }
   renderTree();
 }
@@ -842,6 +878,16 @@ window.toggleTreeFolder = async (id) => {
   renderTree();
 };
 
+function findTreePath(nodeId, nodeName, targetId) {
+  if (nodeId === targetId) return [{ id: nodeId, name: nodeName }];
+  const kids = treeChildrenMap[nodeId] || [];
+  for (const child of kids) {
+    const sub = findTreePath(child.id, child.name, targetId);
+    if (sub) return [{ id: nodeId, name: nodeName }, ...sub];
+  }
+  return null;
+}
+
 window.selectTreeFolder = (id, name) => {
   if (id === "root") {
     expStack = [{ id: "root", name: treeRootName }];
@@ -852,7 +898,11 @@ window.selectTreeFolder = (id, name) => {
   } else if (id === "__trash__") {
     expStack = [{ id: "__trash__", name: "Thùng rác" }];
   } else {
-    expStack = [{ id: "root", name: treeRootName }, { id, name }];
+    const fullPath =
+      findTreePath("root", treeRootName, id) ||
+      findTreePath("__shared__", "Được chia sẻ với tôi", id) ||
+      findTreePath("__drives__", "Bộ nhớ dùng chung", id);
+    expStack = fullPath || [{ id: "root", name: treeRootName }, { id, name }];
   }
   $("expSearchInput").value = "";
   loadExplorer(id, "");
@@ -1353,11 +1403,16 @@ window.jumpCrumb = (idx) => {
   loadExplorer(expStack[idx].id, "");
 };
 
-async function loadExplorer(folderId, search) {
+async function loadExplorer(folderId, search, opts = {}) {
   renderBreadcrumbs();
   $("explorerList").innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách Google Drive...</div>`;
   const res = await window.pywebview.api.explorer_list(folderId, search || "");
   if (!res || !res.ok) {
+    if (opts.fallbackToRoot && folderId !== "root" && !search) {
+      expStack = [{ id: "root", name: treeRootName || "My Drive" }];
+      persistExplorerLocation();
+      return loadExplorer("root", "", { fallbackToRoot: false });
+    }
     $("explorerList").innerHTML = `<div class="empty-state" style="grid-column:1/-1;">${escapeHtml(res?.error || "Không thể tải danh sách.")}</div>`;
     return;
   }
@@ -1368,11 +1423,14 @@ async function loadExplorer(folderId, search) {
   }
   expItemsCache = data.items || [];
   isExpTrashView = Boolean(data.is_trash);
-  if (!search && !isExpTrashView) {
-    treeChildrenMap[data.folder_id] = expItemsCache
-      .filter((x) => x.is_folder)
-      .map((x) => ({ id: x.id, name: x.name }));
-    renderTree();
+  if (!search) {
+    persistExplorerLocation();
+    if (!isExpTrashView) {
+      treeChildrenMap[data.folder_id] = expItemsCache
+        .filter((x) => x.is_folder)
+        .map((x) => ({ id: x.id, name: x.name }));
+      renderTree();
+    }
   }
   renderExplorerItems();
 }

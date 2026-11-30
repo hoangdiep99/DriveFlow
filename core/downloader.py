@@ -24,7 +24,9 @@ from core.config import (
     SPEED_WORKERS,
     estimate_eta_seconds,
     format_duration_vi,
+    format_network_error_vi,
     get_config_dir,
+    maybe_enable_ipv4_fallback,
     sanitize_filename,
 )
 from core.drive_auth import DriveAuthManager
@@ -154,7 +156,7 @@ class DownloadJob:
             "eta_sec": round(self.eta_sec, 1),
             "elapsed_sec": round(self.elapsed_sec, 1),
             "error_message": self.error_message,
-            "can_retry_failed": len(self.failed_tasks) > 0,
+            "can_retry_failed": len(self.failed_tasks) > 0 or self.status == "error",
             "speed_mode": self.speed_mode,
             "duplicate_mode": self.duplicate_mode,
             "export_google_docs": self.export_google_docs,
@@ -210,7 +212,7 @@ class DownloadManager:
     DOWNLOAD_CHUNK_SIZE = 256 * 1024        # 256 KiB socket read chunks
     MULTISTREAM_MIN_SIZE = 32 * 1024 * 1024  # 32 MiB threshold for parallel HTTP Range streams
     MULTISTREAM_MAX_STREAMS = 8              # Up to 8 parallel streams per large file (IDM-style)
-    SCAN_MAX_WORKERS = 5                     # Parallel subfolder scanning threads
+    SCAN_MAX_WORKERS = 4                     # Parallel subfolder scanning threads
 
     @classmethod
     def choose_stream_count(cls, file_size: int, workers: int, total_tasks: int) -> int:
@@ -436,9 +438,8 @@ class DownloadManager:
             export_google_docs=export_google_docs,
         )
         api_key = self.get_api_key()
-        service = self.auth.get_service(api_key=api_key)
-        if service is not None:
-            tasks = self._scan_via_api(dummy_job, service, api_key, emit=False)
+        if self.auth.get_access_token() or api_key:
+            tasks = self._scan_via_api(dummy_job, None, api_key, emit=False)
         else:
             tasks = self._scan_via_public(dummy_job, emit=False)
 
@@ -532,13 +533,18 @@ class DownloadManager:
     def retry_failed(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job or not job.failed_tasks:
+            if not job or (not job.failed_tasks and job.status != "error"):
                 return False
             job.pause_event.clear()
             job.cancel_event.clear()
+            job.error_message = ""
             job.status = "queued"
-            self._queue.put((job_id, True))
-            self._log("info", f"Thử lại {len(job.failed_tasks)} file lỗi cho '{job.title}'")
+            retry_only = len(job.failed_tasks) > 0
+            self._queue.put((job_id, retry_only))
+            if retry_only:
+                self._log("info", f"Thử lại {len(job.failed_tasks)} file lỗi cho '{job.title}'")
+            else:
+                self._log("info", f"Thử lại tải '{job.title}'")
         self._emit_jobs()
         return True
 
@@ -617,11 +623,11 @@ class DownloadManager:
         else:
             job.status = "scanning"
             self._emit_jobs()
-            service = self.auth.get_service(api_key=api_key)
+            has_api = bool(self.auth.get_access_token() or api_key)
 
             try:
-                if service is not None:
-                    tasks = self._scan_via_api(job, service, api_key)
+                if has_api:
+                    tasks = self._scan_via_api(job, None, api_key)
                 else:
                     tasks = self._scan_via_public(job)
             except Exception as exc:
@@ -630,7 +636,7 @@ class DownloadManager:
                     self._emit_jobs()
                     return
                 job.status = "error"
-                job.error_message = str(exc)
+                job.error_message = format_network_error_vi(exc)
                 self._log("error", f"Không thể quét link {job.target.item_id}: {exc}")
                 self._emit_jobs()
                 return
@@ -810,29 +816,79 @@ class DownloadManager:
         if self._queue.empty():
             self.on_event("queue_idle", {"status": job.status})
 
+    def _api_get_json(
+        self,
+        path: str,
+        params: dict[str, Any],
+        api_key: str,
+        stop_check: Optional[Callable[[], bool]] = None,
+    ) -> dict[str, Any]:
+        """Execute a Drive v3 REST GET using requests.Session with retries, 401 refresh, and IPv4 fallback."""
+        sess = self._get_http_session()
+        url = f"https://www.googleapis.com/drive/v3/{path.lstrip('/')}"
+        last_exc: Optional[Exception] = None
+
+        for attempt in range(4):
+            if stop_check and stop_check():
+                raise RuntimeError("Đã dừng quét.")
+            try:
+                token = self.auth.get_access_token()
+                headers: dict[str, str] = {}
+                req_params = {k: v for k, v in params.items() if v is not None}
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                elif api_key:
+                    req_params["key"] = api_key
+
+                resp = sess.get(url, headers=headers, params=req_params, timeout=(10, 30))
+                if resp.status_code == 401 and token:
+                    self.auth.force_refresh_token()
+                    raise RuntimeError("HTTP 401 (đang làm mới token)")
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    raise RuntimeError(f"HTTP {resp.status_code}")
+                resp.raise_for_status()
+                return resp.json()
+            except Exception as exc:
+                last_exc = exc
+                if stop_check and stop_check():
+                    raise
+                if maybe_enable_ipv4_fallback(exc):
+                    self._log(
+                        "warn",
+                        "Phát hiện kết nối IPv6 không phản hồi (WinError 10060) — tự động chuyển sang IPv4 ổn định.",
+                    )
+                if attempt < 3:
+                    time.sleep((1.2 ** attempt) + random.uniform(0.1, 0.4))
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc
+
     def _scan_via_api(
         self, job: DownloadJob, service: Any, api_key: str, emit: bool = True
     ) -> list[FileTask]:
-        meta = (
-            service.files()
-            .get(
-                fileId=job.target.item_id,
-                fields="id,name,mimeType,size,md5Checksum,shortcutDetails",
-                supportsAllDrives=True,
-            )
-            .execute()
+        stop_check = lambda: self._is_stopped(job)
+        meta = self._api_get_json(
+            f"files/{job.target.item_id}",
+            {
+                "fields": "id,name,mimeType,size,md5Checksum,shortcutDetails",
+                "supportsAllDrives": "true",
+            },
+            api_key,
+            stop_check=stop_check,
         )
         if meta.get("mimeType") == SHORTCUT_MIME:
             target_id = (meta.get("shortcutDetails") or {}).get("targetId")
             if target_id:
-                meta = (
-                    service.files()
-                    .get(
-                        fileId=target_id,
-                        fields="id,name,mimeType,size,md5Checksum",
-                        supportsAllDrives=True,
-                    )
-                    .execute()
+                meta = self._api_get_json(
+                    f"files/{target_id}",
+                    {
+                        "fields": "id,name,mimeType,size,md5Checksum",
+                        "supportsAllDrives": "true",
+                    },
+                    api_key,
+                    stop_check=stop_check,
                 )
 
         root_name = sanitize_filename(meta.get("name") or job.target.item_id)
@@ -858,24 +914,24 @@ class DownloadManager:
         ) -> list[tuple[str, Path, str]]:
             if self._is_stopped(job):
                 return []
-            svc = self.auth.get_service(api_key=api_key)
             page_token: Optional[str] = None
             subfolders: list[tuple[str, Path, str]] = []
 
             while True:
                 if self._is_stopped(job):
                     return []
-                resp = (
-                    svc.files()
-                    .list(
-                        q=f"'{folder_id}' in parents and trashed = false",
-                        fields="nextPageToken, files(id, name, mimeType, size, md5Checksum, shortcutDetails)",
-                        pageSize=1000,
-                        pageToken=page_token,
-                        supportsAllDrives=True,
-                        includeItemsFromAllDrives=True,
-                    )
-                    .execute()
+                resp = self._api_get_json(
+                    "files",
+                    {
+                        "q": f"'{folder_id}' in parents and trashed = false",
+                        "fields": "nextPageToken, files(id, name, mimeType, size, md5Checksum, shortcutDetails)",
+                        "pageSize": 1000,
+                        "pageToken": page_token,
+                        "supportsAllDrives": "true",
+                        "includeItemsFromAllDrives": "true",
+                    },
+                    api_key,
+                    stop_check=stop_check,
                 )
                 page_tasks: list[FileTask] = []
                 for item in resp.get("files", []):
@@ -1157,7 +1213,7 @@ class DownloadManager:
                         task, token, api_key, acknowledge_abuse=ack_abuse
                     )
                     headers["Range"] = f"bytes={seg[2]}-{seg[1]}"
-                    resp = sess.get(url, headers=headers, params=params, stream=True, timeout=(30, 60))
+                    resp = sess.get(url, headers=headers, params=params, stream=True, timeout=(12, 60))
 
                     if resp.status_code == 401 and token:
                         resp.close()
@@ -1228,11 +1284,16 @@ class DownloadManager:
                 except Exception as exc:
                     if self._is_stopped(job) or range_unsupported.is_set():
                         return False, ""
+                    if maybe_enable_ipv4_fallback(exc):
+                        self._log(
+                            "warn",
+                            "Phát hiện kết nối IPv6 không phản hồi (WinError 10060) — tự động chuyển sang IPv4 ổn định.",
+                        )
                     consecutive_errors += 1
                     if consecutive_errors < 5:
                         time.sleep(min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.5)))
                         continue
-                    return False, f"Lỗi tải '{task.name}': {exc}"
+                    return False, f"Lỗi tải '{task.name}': {format_network_error_vi(exc)}"
 
             return seg[2] > seg[1], ""
 
@@ -1357,7 +1418,7 @@ class DownloadManager:
                         task, token, api_key, acknowledge_abuse=ack_abuse
                     )
                     headers.update(api_headers)
-                    resp = sess.get(url, headers=headers, params=params, stream=True, timeout=(30, 60))
+                    resp = sess.get(url, headers=headers, params=params, stream=True, timeout=(12, 60))
                 else:
                     resp = resolve_public_download_response(task.file_id, sess, timeout=30)
                     if not task.is_duplicate_renamed and task.local_path.name.startswith("file_"):
@@ -1461,11 +1522,16 @@ class DownloadManager:
                     return False, ""
                 if job.pause_event.is_set():
                     return False, ""
+                if maybe_enable_ipv4_fallback(exc):
+                    self._log(
+                        "warn",
+                        "Phát hiện kết nối IPv6 không phản hồi (WinError 10060) — tự động chuyển sang IPv4 ổn định.",
+                    )
                 consecutive_errors += 1
                 if consecutive_errors < 5:
                     delay = min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.6))
                     time.sleep(delay)
                     continue
-                return False, f"Lỗi tải '{task.name}': {exc}"
+                return False, f"Lỗi tải '{task.name}': {format_network_error_vi(exc)}"
 
         return False, f"Lỗi tải '{task.name}'"

@@ -500,3 +500,38 @@ def test_single_stream_keeps_part_on_early_disconnect_and_resumes(tmp_path: Path
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_network_error_formatting_and_scan_error_retry(tmp_path: Path):
+    from core.config import format_network_error_vi, load_settings
+    from core.downloader import DownloadJob, DownloadManager
+    from core.drive_auth import DriveAuthManager
+    from core.drive_parser import DriveTarget
+
+    msg_10060 = format_network_error_vi(TimeoutError("[WinError 10060] A connection attempt failed"))
+    assert "WinError 10060" in msg_10060 and "Thử lại" in msg_10060
+
+    s = load_settings()
+    assert isinstance(s["exp_last_stack"], list) and s["exp_last_stack"][0]["id"] == "root"
+    assert "exp_last_account" in s
+
+    mgr = DownloadManager(auth=DriveAuthManager(), on_event=lambda *_: None, get_api_key=lambda: "")
+    mgr._history_path = tmp_path / "history.json"
+    mgr._log_path = tmp_path / "app.log"
+    dispatched = []
+    mgr._process_job = lambda j, retry_only=False: dispatched.append((j.job_id, retry_only))
+
+    job = DownloadJob(
+        job_id="err1",
+        target=DriveTarget(original_url="https://drive.google.com/drive/folders/abc123", item_id="abc123", kind_hint="folder"),
+        dest_root=str(tmp_path),
+        status="error",
+        error_message=msg_10060,
+    )
+    assert job.to_dict()["can_retry_failed"] is True
+    mgr._jobs["err1"] = job
+    mgr._job_order.append("err1")
+    assert mgr.retry_failed("err1") is True
+    mgr._queue.join()
+    assert job.error_message == ""
+    assert dispatched == [("err1", False)]

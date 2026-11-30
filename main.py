@@ -192,6 +192,8 @@ class AppBridge:
             "exp_sort_dir",
             "logs_expanded",
             "upload_panel_height",
+            "exp_last_stack",
+            "exp_last_account",
         }
         changed = False
         for k, v in (patch or {}).items():

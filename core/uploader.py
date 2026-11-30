@@ -18,7 +18,13 @@ from typing import Any, Callable, Optional
 
 import requests
 
-from core.config import FOLDER_MIME, estimate_eta_seconds, format_duration_vi
+from core.config import (
+    FOLDER_MIME,
+    estimate_eta_seconds,
+    format_duration_vi,
+    format_network_error_vi,
+    maybe_enable_ipv4_fallback,
+)
 from core.downloader import BandwidthLimiter, compute_file_md5
 from core.drive_auth import DriveAuthManager
 from core.notifier import notify_desktop
@@ -1047,7 +1053,7 @@ class UploadManager:
                                 task.session_uri,
                                 headers=put_headers,
                                 data=stream,
-                                timeout=(30, 120),
+                                timeout=(12, 120),
                             )
                         except _UploadStoppedError:
                             if stream.bytes_reported:
@@ -1106,10 +1112,15 @@ class UploadManager:
             except Exception as exc:
                 if self._is_stopped(job):
                     return "stopped", ""
+                if maybe_enable_ipv4_fallback(exc):
+                    self._log(
+                        "warn",
+                        "Phát hiện kết nối IPv6 không phản hồi (WinError 10060) — tự động chuyển sang IPv4 ổn định.",
+                    )
                 consecutive_errors += 1
                 if consecutive_errors < 5:
                     time.sleep(min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.5)))
                     continue
-                return "error", f"Lỗi tải lên '{task.name}': {exc}"
+                return "error", f"Lỗi tải lên '{task.name}': {format_network_error_vi(exc)}"
 
         return "error", f"Lỗi tải lên '{task.name}'"

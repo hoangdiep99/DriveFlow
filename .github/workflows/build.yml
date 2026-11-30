@@ -39,9 +39,23 @@ jobs:
           path: |
             dist/DriveFlow-Setup.exe
             dist/DriveFlow.exe
+      - name: Publish Windows assets immediately (GitHub & Cloudflare R2)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          python -m pip install -q boto3
+          python build/publish_assets.py dist/DriveFlow-Setup.exe dist/DriveFlow.exe
 
   build-macos-arm64:
     runs-on: macos-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -60,6 +74,18 @@ jobs:
         with:
           name: DriveFlow-macOS-arm64
           path: dist/DriveFlow-macOS-*.dmg
+      - name: Publish macOS ARM64 asset immediately (GitHub & Cloudflare R2)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          python3 -m pip install -q boto3
+          python3 build/publish_assets.py dist/DriveFlow-macOS-*.dmg
 
   build-macos-intel:
     runs-on: macos-15-intel
@@ -81,78 +107,15 @@ jobs:
         with:
           name: DriveFlow-macOS-x86_64
           path: dist/DriveFlow-macOS-*.dmg
-
-  publish-release:
-    needs: [build-windows, build-macos-arm64, build-macos-intel]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-      - name: Create GitHub Release
+      - name: Publish macOS Intel asset immediately (GitHub & Cloudflare R2)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" release-assets/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "DriveFlow $TAG" \
-            --notes "Bản phát hành chính thức **DriveFlow $TAG** cho Windows (x64) và macOS (Apple Silicon & Intel). Xem hướng dẫn chi tiết tại README." \
-            || gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
-
-      - name: Mirror Release Assets to Cloudflare R2 (when configured)
-        env:
+          TAG: ${{ github.ref_name }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          TAG: ${{ github.ref_name }}
         run: |
-          if [ -z "$R2_ACCOUNT_ID" ] || [ -z "$R2_BUCKET" ] || [ -z "$R2_ACCESS_KEY_ID" ] || [ -z "$R2_SECRET_ACCESS_KEY" ]; then
-            echo "Cloudflare R2 secrets not configured — skipping R2 mirror upload."
-            exit 0
-          fi
           python3 -m pip install -q boto3
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          import boto3
-          from botocore.config import Config
-
-          account_id = os.environ["R2_ACCOUNT_ID"].strip()
-          bucket = os.environ["R2_BUCKET"].strip()
-          tag = os.environ["TAG"].strip()
-
-          s3 = boto3.client(
-              "s3",
-              endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
-              aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"].strip(),
-              aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"].strip(),
-              region_name="auto",
-              config=Config(signature_version="s3v4"),
-          )
-
-          assets = []
-          for p in sorted(Path("release-assets").iterdir()):
-              if not p.is_file():
-                  continue
-              ctype = "application/x-msdownload" if p.suffix.lower() == ".exe" else "application/octet-stream"
-              ver_key = f"{tag}/{p.name}"
-              lat_key = f"latest/{p.name}"
-              s3.upload_file(str(p), bucket, ver_key, ExtraArgs={"ContentType": ctype, "CacheControl": "public, max-age=31536000"})
-              s3.upload_file(str(p), bucket, lat_key, ExtraArgs={"ContentType": ctype, "CacheControl": "public, max-age=300"})
-              assets.append({"name": p.name, "size": p.stat().st_size})
-              print(f"Uploaded to R2: {ver_key} & {lat_key}")
-
-          manifest = json.dumps({"tag": tag, "version": tag.lstrip("v"), "assets": assets}, ensure_ascii=False).encode("utf-8")
-          s3.put_object(
-              Bucket=bucket,
-              Key="latest/version.json",
-              Body=manifest,
-              ContentType="application/json; charset=utf-8",
-              CacheControl="no-cache, max-age=60",
-          )
-          print("Uploaded R2 manifest: latest/version.json")
-          PY
+          python3 build/publish_assets.py dist/DriveFlow-macOS-*.dmg

@@ -379,6 +379,75 @@
       font-size: 12px;
     }
 
+    .usage-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .usage-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+    }
+
+    .usage-card h3 {
+      font-size: 15.5px;
+      font-weight: 700;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: #fff;
+    }
+
+    .usage-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    .usage-list li {
+      padding-left: 14px;
+      position: relative;
+    }
+
+    .usage-list li::before {
+      content: "•";
+      position: absolute;
+      left: 0;
+      color: var(--sky);
+      font-weight: 700;
+    }
+
+    .usage-list strong { color: #e2e8f0; }
+
+    .kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      color: #e2e8f0;
+    }
+
+    .guide-sub-heading {
+      font-size: 16px;
+      font-weight: 700;
+      margin-bottom: 12px;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
     /* Footer */
     .footer {
       margin-top: 56px;
@@ -540,16 +609,56 @@
       </div>
     </section>
 
-    <!-- Login Guide -->
+    <!-- Usage & Login Guide -->
     <section class="section" id="guide">
-      <h2 class="section-title">Hướng dẫn đăng nhập lần đầu (3 bước)</h2>
-      <p class="section-sub">Chỉ cần đăng nhập 1 lần duy nhất — các lần mở app sau tự động kết nối</p>
+      <h2 class="section-title">Hướng dẫn cài đặt &amp; sử dụng nhanh</h2>
+      <p class="section-sub">Chỉ mất 1 phút làm quen — đăng nhập Google Drive 1 lần duy nhất, các lần sau tự động kết nối</p>
+
+      <div class="usage-grid">
+        <div class="usage-card">
+          <h3>1️⃣ Cài đặt &amp; Khởi động</h3>
+          <ul class="usage-list">
+            <li><strong>Windows:</strong> Chạy <code>DriveFlow-Setup.exe</code> → <strong>Next → Install</strong>. Tự tạo icon ngoài màn hình nền và chạy ẩn gọn dưới khay hệ thống khi mở máy.</li>
+            <li><strong>macOS:</strong> Mở file <code>.dmg</code> đúng chip (M1–M4 chọn <code>arm64</code>, máy cũ chọn <code>x86_64</code>) rồi kéo <strong>DriveFlow</strong> vào <strong>Applications</strong>.</li>
+            <li><strong>Cập nhật 1 chạm (Win):</strong> Khi có bản mới, bấm <strong>⚡ Cập nhật ngay</strong> trên thanh thông báo — app tự tải, đóng bản cũ, cài đặt và mở lại.</li>
+          </ul>
+        </div>
+
+        <div class="usage-card">
+          <h3>2️⃣ Tải xuống từ Google Drive</h3>
+          <ul class="usage-list">
+            <li>Chọn thư mục lưu ở mục <strong>Lưu vào</strong> (tự nhớ các thư mục gần đây).</li>
+            <li>Dán 1 hoặc nhiều link Drive vào ô nhập (hoặc bật <strong>Bắt Clipboard</strong> để cứ copy link là app tự điền).</li>
+            <li>Bấm <strong>+ Thêm &amp; tải</strong> để tải nguyên cấu trúc thư mục, hoặc bấm <strong>Xem trước</strong> để lọc theo đuôi file (<code>.NEF</code>, <code>.JPG</code>, <code>.MP4</code>...).</li>
+            <li>File lớn (≥ 32 MB) tự tải đa luồng 4–8 kết nối; hỗ trợ <strong>Tạm dừng / Tiếp tục</strong>, kiểm tra MD5 và hẹn giờ <strong>Ngủ / Tắt máy</strong> khi treo qua đêm.</li>
+          </ul>
+        </div>
+
+        <div class="usage-card">
+          <h3>3️⃣ Tải lên &amp; Quản lý Drive (Explorer)</h3>
+          <ul class="usage-list">
+            <li><strong>3 cách tải lên nhanh:</strong> Kéo thả file/thư mục trực tiếp vào khung phải, nhấn <span class="kbd">Ctrl+C</span> / <span class="kbd">Ctrl+V</span> từ máy tính, hoặc bấm <strong>↑ Tải file / thư mục lên</strong>.</li>
+            <li>Hỗ trợ đầy đủ <strong>Drive của tôi</strong>, <strong>Được chia sẻ với tôi</strong>, <strong>Bộ nhớ dùng chung</strong>, <strong>Thùng rác</strong> và <strong>tự nhớ thư mục mở lần cuối</strong>.</li>
+            <li>Bấm <strong>🔗 Lấy link share</strong> (hoặc chuột phải) để bật chia sẻ &amp; copy link trong 1 chạm; kéo thanh ngang hoặc bấm <strong>⤢ Mở rộng</strong> để xem rõ tiến độ, tốc độ &amp; giờ dự kiến xong.</li>
+          </ul>
+        </div>
+
+        <div class="usage-card">
+          <h3>4️⃣ Phím tắt &amp; Mẹo dùng tiện hơn</h3>
+          <ul class="usage-list">
+            <li><strong>Phím tắt Explorer:</strong> <span class="kbd">Ctrl/⌘+C</span> Sao chép · <span class="kbd">Ctrl/⌘+X</span> Cắt · <span class="kbd">Ctrl/⌘+V</span> Dán / Tải lên · <span class="kbd">Ctrl/⌘+A</span> Chọn hết · <span class="kbd">F2</span> Đổi tên · <span class="kbd">Del</span> Xoá · <span class="kbd">F5</span> Làm mới.</li>
+            <li><strong>Tối ưu mạng:</strong> Vào <strong>Tuỳ chọn</strong> để chỉnh số luồng, giới hạn MB/s hoặc để chế độ <strong>Tự động</strong> (tự chừa 20% mạng cho app khác).</li>
+            <li><strong>Chạy ẩn dưới khay hệ thống:</strong> Bấm dấu <strong>X</strong> app thu gọn xuống System Tray; muốn thoát hẳn thì chuột phải icon khay hệ thống → <strong>Thoát hoàn toàn</strong>.</li>
+          </ul>
+        </div>
+      </div>
 
       <div class="guide-box">
+        <div class="guide-sub-heading">🔐 Hướng dẫn đăng nhập Google Drive lần đầu (3 bước)</div>
         <div class="steps-row">
-          <div class="step-pill"><strong>Bước 1:</strong> Khi hiện cảnh báo Google chưa xác minh, bấm <b>Nâng cao</b>.</div>
+          <div class="step-pill"><strong>Bước 1:</strong> Bấm <b>Kết nối Google Drive</b>, khi hiện cảnh báo Google chưa xác minh thì bấm <b>Nâng cao</b>.</div>
           <div class="step-pill"><strong>Bước 2:</strong> Bấm <b>Đi tới DriveMaster Pro (không an toàn)</b>.</div>
-          <div class="step-pill"><strong>Bước 3:</strong> Bấm <b>Tiếp tục</b> để hoàn tất cấp quyền Google Drive.</div>
+          <div class="step-pill"><strong>Bước 3:</strong> Bấm <b>Tiếp tục</b> để hoàn tất cấp quyền Google Drive (chỉ cần làm 1 lần).</div>
         </div>
         <img src="assets/huong_dan_dang_nhap.png" alt="Hướng dẫn đăng nhập 3 bước" class="guide-img" id="guideImg" />
         <div class="mac-note">

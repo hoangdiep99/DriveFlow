@@ -20,12 +20,13 @@ import webview
 from PIL import Image
 from webview.dom import DOMEventHandler
 
+from core.autostart import is_autostart_enabled, set_autostart
 from core.config import APP_NAME, APP_VERSION, load_settings, save_settings
 from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
 from core.notifier import trigger_power_action
-from core.updater import check_for_updates
+from core.updater import check_for_updates, download_installer, launch_windows_installer
 from core.uploader import VIRTUAL_ROOTS, DriveExplorer, UploadManager
 
 
@@ -45,9 +46,13 @@ class AppBridge:
         self._auth = DriveAuthManager(project_root=self._project_root)
         self._window: webview.Window | None = None
         self._tray: pystray.Icon | None = None
+        self._instance_sock: socket.socket | None = None
         self._force_quit = False
+        self._updating = False
         self._save_timer: threading.Timer | None = None
         self._save_lock = threading.Lock()
+        if getattr(sys, "frozen", False) and platform.system() == "Windows":
+            self._settings["auto_start_minimized"] = is_autostart_enabled()
         self._manager = DownloadManager(
             auth=self._auth,
             on_event=self._emit_to_ui,
@@ -70,6 +75,17 @@ class AppBridge:
 
     def _set_tray(self, tray: pystray.Icon) -> None:
         self._tray = tray
+
+    def _set_instance_socket(self, sock: socket.socket) -> None:
+        self._instance_sock = sock
+
+    def _close_instance_socket(self) -> None:
+        if self._instance_sock is not None:
+            try:
+                self._instance_sock.close()
+            except Exception:
+                pass
+            self._instance_sock = None
 
     def _emit_to_ui(self, event_type: str, payload: Any) -> None:
         if event_type == "queue_idle" and payload.get("status") == "done":
@@ -214,6 +230,7 @@ class AppBridge:
             int(self._settings.get("custom_workers", 6) or 6),
             int(self._settings.get("reserve_bandwidth_pct", 20) if self._settings.get("reserve_bandwidth_pct") is not None else 20),
         )
+        set_autostart(bool(self._settings.get("auto_start_minimized", False)))
         return {"ok": True}
 
     def export_logs(self) -> dict[str, Any]:
@@ -517,6 +534,84 @@ class AppBridge:
             self._emit_to_ui("update_available", info)
         return info
 
+    def get_active_transfers_count(self) -> int:
+        dl_active = sum(
+            1
+            for j in self._manager.get_all_jobs()
+            if j.get("status") in ("queued", "scanning", "downloading")
+        )
+        up_active = sum(
+            1
+            for j in self._uploader.get_all_jobs()
+            if j.get("status") in ("queued", "preparing", "uploading")
+        )
+        return dl_active + up_active
+
+    def start_auto_update(self, download_url: str, version: str = "") -> dict[str, Any]:
+        if not download_url:
+            return {"ok": False, "error": "Không tìm thấy link tải bản cập nhật."}
+
+        # macOS or non-installer asset: open in default browser
+        if platform.system() != "Windows" or not download_url.lower().endswith("-setup.exe"):
+            self.open_external_url(download_url)
+            return {"ok": True, "mode": "browser"}
+
+        if self._updating:
+            return {"ok": False, "error": "Đang tải bản cập nhật, vui lòng chờ..."}
+        self._updating = True
+
+        def _worker() -> None:
+            try:
+                self._emit_to_ui(
+                    "update_progress",
+                    {"stage": "downloading", "percent": 0, "downloaded": 0, "total": 0, "version": version},
+                )
+
+                def _on_prog(done: int, total: int) -> None:
+                    pct = round((done / total) * 100, 1) if total > 0 else 0
+                    self._emit_to_ui(
+                        "update_progress",
+                        {
+                            "stage": "downloading",
+                            "percent": min(100, pct),
+                            "downloaded": done,
+                            "total": total,
+                            "version": version,
+                        },
+                    )
+
+                installer_path = download_installer(download_url, version=version, on_progress=_on_prog)
+                self._emit_to_ui(
+                    "update_progress",
+                    {"stage": "installing", "percent": 100, "version": version},
+                )
+                self._save_window_geometry()
+                self._close_instance_socket()
+                autostart_on = bool(self._settings.get("auto_start_minimized", True))
+                launch_windows_installer(installer_path, autostart_enabled=autostart_on)
+                time.sleep(0.45)
+                self._force_quit = True
+                if self._tray:
+                    try:
+                        self._tray.stop()
+                    except Exception:
+                        pass
+                if self._window:
+                    try:
+                        self._window.destroy()
+                    except Exception:
+                        pass
+                os._exit(0)
+            except Exception as exc:
+                self._updating = False
+                self._emit_to_ui(
+                    "update_progress",
+                    {"stage": "error", "error": str(exc), "version": version},
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "mode": "auto"}
+
     def open_external_url(self, url: str) -> None:
         if url and url.startswith(("https://", "http://")):
             webbrowser.open(url)
@@ -650,7 +745,11 @@ def _setup_tray(bridge: AppBridge, window: webview.Window) -> pystray.Icon | Non
         image = Image.open(icon_path) if icon_path.exists() else Image.new("RGB", (64, 64), (99, 102, 241))
 
         def on_show(icon, item) -> None:
-            window.show()
+            try:
+                window.show()
+                window.restore()
+            except Exception:
+                pass
 
         def on_quit(icon, item) -> None:
             bridge._force_quit = True
@@ -719,7 +818,13 @@ def main() -> None:
     if instance_sock is None:
         return
 
+    start_minimized = (
+        ("--minimized" in sys.argv or "--autostart" in sys.argv)
+        and platform.system() != "Darwin"
+    )
+
     bridge = AppBridge()
+    bridge._set_instance_socket(instance_sock)
     ui_path = get_resource_base() / "ui" / "index.html"
     win_w = max(840, int(bridge._settings.get("window_width") or 1160))
     win_h = max(640, int(bridge._settings.get("window_height") or 800))
@@ -734,6 +839,7 @@ def main() -> None:
         "height": win_h,
         "min_size": (840, 640),
         "background_color": "#0b0d17",
+        "hidden": start_minimized,
     }
     if isinstance(win_x, int) and isinstance(win_y, int) and win_x >= -100 and win_y >= -100:
         create_kwargs["x"] = win_x
@@ -757,10 +863,7 @@ def main() -> None:
                 bridge._tray.stop()
             except Exception:
                 pass
-        try:
-            instance_sock.close()
-        except Exception:
-            pass
+        bridge._close_instance_socket()
         return True
 
     def on_resized(width: int, height: int) -> None:

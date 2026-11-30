@@ -423,7 +423,7 @@
     <header class="hero">
       <div class="hero-pill">
         <span class="hero-dot"></span>
-        <span id="versionPill">Phiên bản mới nhất v2.3.0 · Miễn phí 100%</span>
+        <span id="versionPill">Phiên bản mới nhất v2.5.0 · Miễn phí 100%</span>
       </div>
       <h1>Tải &amp; Quản lý Google Drive <span>siêu tốc, không sót file</span></h1>
       <p>
@@ -432,8 +432,8 @@
       </p>
 
       <div class="hero-cta-row">
-        <a class="btn-primary" id="primaryDlBtn" href="https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow.exe">
-          ⬇️ <span id="primaryDlText">Tải DriveFlow cho Windows</span>
+        <a class="btn-primary" id="primaryDlBtn" href="https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-Setup.exe">
+          ⬇️ <span id="primaryDlText">Tải bộ cài DriveFlow cho Windows</span>
         </a>
         <a class="btn-ghost" href="#download">Xem tất cả bản cài Win &amp; Mac</a>
       </div>
@@ -444,7 +444,7 @@
           <div class="stat-label">Tổng lượt tải</div>
         </div>
         <div class="stat-item">
-          <div class="stat-value" id="latestVersion">v2.3.0</div>
+          <div class="stat-value" id="latestVersion">v2.5.0</div>
           <div class="stat-label">Phiên bản hiện tại</div>
         </div>
         <div class="stat-item">
@@ -462,13 +462,16 @@
       <div class="dl-grid">
         <div class="dl-card" id="cardWin">
           <div class="dl-os">🪟 Windows 10 / 11 (64-bit)</div>
-          <div class="dl-file">DriveFlow.exe</div>
+          <div class="dl-file">DriveFlow-Setup.exe</div>
           <div class="dl-meta">
-            <span id="sizeWin">~41.5 MB</span>
+            <span id="sizeWin">~36 MB · Tự cập nhật 1 chạm</span>
             <span id="dlWin">Lượt tải: —</span>
           </div>
-          <a class="dl-btn" id="linkWin" href="https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow.exe">
-            ⬇️ Tải cho Windows
+          <a class="dl-btn" id="linkWin" href="https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-Setup.exe">
+            ⬇️ Tải bộ cài Windows
+          </a>
+          <a id="linkWinPortable" href="https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow.exe" style="text-align:center;font-size:12px;color:var(--muted);margin-top:-4px;">
+            Hoặc tải bản Portable chạy ngay (DriveFlow.exe)
           </a>
         </div>
 
@@ -588,8 +591,8 @@
       primaryText.textContent = "Tải DriveFlow cho macOS (M1–M4)";
     } else {
       markRecommended("cardWin");
-      primaryBtn.href = "https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow.exe";
-      primaryText.textContent = "Tải DriveFlow cho Windows";
+      primaryBtn.href = "https://github.com/hoangdiep99/DriveFlow/releases/latest/download/DriveFlow-Setup.exe";
+      primaryText.textContent = "Tải bộ cài DriveFlow cho Windows";
     }
 
     // Lightbox zoom for guide image
@@ -620,12 +623,18 @@
         const assetMap = {};
         (latest.assets || []).forEach((a) => { assetMap[a.name] = a; });
 
-        if (assetMap["DriveFlow.exe"]) {
-          const a = assetMap["DriveFlow.exe"];
-          document.getElementById("sizeWin").textContent = fmtMB(a.size);
-          document.getElementById("dlWin").textContent = `Lượt tải: ${a.download_count.toLocaleString("vi-VN")}`;
-          document.getElementById("linkWin").href = a.browser_download_url;
-          if (!isMac) primaryBtn.href = a.browser_download_url;
+        const winSetup = assetMap["DriveFlow-Setup.exe"];
+        const winPort = assetMap["DriveFlow.exe"];
+        const winPrimary = winSetup || winPort;
+        if (winPrimary) {
+          const winCount = (winSetup?.download_count || 0) + (winPort?.download_count || 0);
+          document.getElementById("sizeWin").textContent = `${fmtMB(winPrimary.size)}${winSetup ? " · Tự cập nhật 1 chạm" : ""}`;
+          document.getElementById("dlWin").textContent = `Lượt tải: ${winCount.toLocaleString("vi-VN")}`;
+          document.getElementById("linkWin").href = winPrimary.browser_download_url;
+          if (!isMac) primaryBtn.href = winPrimary.browser_download_url;
+        }
+        if (winPort && document.getElementById("linkWinPortable")) {
+          document.getElementById("linkWinPortable").href = winPort.browser_download_url;
         }
         if (assetMap["DriveFlow-macOS-arm64.dmg"]) {
           const a = assetMap["DriveFlow-macOS-arm64.dmg"];

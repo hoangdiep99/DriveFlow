@@ -172,14 +172,49 @@ window.onBackendEvent = function (type, payload) {
     }
   } else if (type === "update_available") {
     showUpdateBanner(payload);
+  } else if (type === "update_progress") {
+    handleUpdateProgress(payload);
   }
 };
 
 function showUpdateBanner(info) {
   if (!info || !info.has_update) return;
   pendingUpdateInfo = info;
+  const dlBtn = $("updateDownloadBtn");
+  dlBtn.disabled = false;
+  dlBtn.textContent = info.can_auto_install ? "⚡ Cập nhật ngay" : "Tải bản mới";
   $("updateBannerText").textContent = `✨ Đã có bản mới DriveFlow v${info.latest_version} (hiện tại v${info.current_version})`;
   $("updateBanner").classList.remove("hidden");
+}
+
+function handleUpdateProgress(prog) {
+  if (!prog) return;
+  const banner = $("updateBanner");
+  const textEl = $("updateBannerText");
+  const dlBtn = $("updateDownloadBtn");
+  banner.classList.remove("hidden");
+  const ver = prog.version ? ` v${prog.version}` : "";
+
+  if (prog.stage === "downloading") {
+    dlBtn.disabled = true;
+    const pct = prog.percent || 0;
+    const sz =
+      prog.total > 0
+        ? ` (${formatBytes(prog.downloaded)} / ${formatBytes(prog.total)})`
+        : prog.downloaded > 0
+          ? ` (${formatBytes(prog.downloaded)})`
+          : "";
+    textEl.textContent = `⏳ Đang tải bản cập nhật DriveFlow${ver}... ${pct}%${sz}`;
+    dlBtn.textContent = `Đang tải ${pct}%...`;
+  } else if (prog.stage === "installing") {
+    dlBtn.disabled = true;
+    dlBtn.textContent = "Đang cài đặt...";
+    textEl.textContent = `🚀 Đã tải xong! Đang đóng app để tự động cài đặt DriveFlow${ver} và mở lại...`;
+  } else if (prog.stage === "error") {
+    dlBtn.disabled = false;
+    dlBtn.textContent = pendingUpdateInfo?.can_auto_install ? "⚡ Thử cập nhật lại" : "Tải bản mới";
+    textEl.textContent = `⚠️ Lỗi tải cập nhật: ${prog.error || "Không xác định"}`;
+  }
 }
 
 function renderAuthStatus(auth) {
@@ -581,6 +616,7 @@ async function init() {
   $("maxSpeedInput").value = currentSettings.max_speed_mbps || 0;
   $("reservePctInput").value =
     currentSettings.reserve_bandwidth_pct !== undefined ? currentSettings.reserve_bandwidth_pct : 20;
+  $("autostartCheck").checked = currentSettings.auto_start_minimized !== false;
   $("minimizeTrayCheck").checked = currentSettings.minimize_to_tray !== false;
   $("exportDocsCheck").checked = currentSettings.export_google_docs !== false;
   $("verifyMd5Check").checked = currentSettings.verify_md5 !== false;
@@ -777,6 +813,7 @@ $("saveSettingsBtn").addEventListener("click", async () => {
   currentSettings.upload_conflict_mode = $("uploadConflictSelect").value;
   currentSettings.max_speed_mbps = Number($("maxSpeedInput").value || 0);
   currentSettings.reserve_bandwidth_pct = Number($("reservePctInput").value || 20);
+  currentSettings.auto_start_minimized = $("autostartCheck").checked;
   currentSettings.minimize_to_tray = $("minimizeTrayCheck").checked;
   currentSettings.export_google_docs = $("exportDocsCheck").checked;
   currentSettings.verify_md5 = $("verifyMd5Check").checked;
@@ -1534,8 +1571,22 @@ $("expUploadFolderBtn").addEventListener("click", async () => {
 });
 
 // Auto-update banner & manual check
-$("updateDownloadBtn").addEventListener("click", () => {
-  if (pendingUpdateInfo?.download_url) {
+$("updateDownloadBtn").addEventListener("click", async () => {
+  if (!pendingUpdateInfo?.download_url) return;
+  if (pendingUpdateInfo.can_auto_install) {
+    const active = await window.pywebview.api.get_active_transfers_count();
+    if (active > 0) {
+      const ok = confirm(
+        `Đang có ${active} tác vụ tải lên/xuống đang chạy.\nCập nhật sẽ tạm đóng ứng dụng rồi tự cài và mở lại DriveFlow.\n\nBạn có muốn tiếp tục cập nhật ngay không?`
+      );
+      if (!ok) return;
+    }
+    const res = await window.pywebview.api.start_auto_update(
+      pendingUpdateInfo.download_url,
+      pendingUpdateInfo.latest_version || ""
+    );
+    if (res && !res.ok && res.error) alert(res.error);
+  } else {
     window.pywebview.api.open_external_url(pendingUpdateInfo.download_url);
   }
 });
@@ -1556,7 +1607,8 @@ $("checkUpdateBtn").addEventListener("click", async () => {
     const res = await window.pywebview.api.check_updates();
     if (res && res.has_update) {
       showUpdateBanner(res);
-      alert(`Đã có bản mới DriveFlow v${res.latest_version}! Bấm "Tải bản mới" trên thanh thông báo để cập nhật.`);
+      const actionHint = res.can_auto_install ? 'Bấm "⚡ Cập nhật ngay"' : 'Bấm "Tải bản mới"';
+      alert(`Đã có bản mới DriveFlow v${res.latest_version}! ${actionHint} trên thanh thông báo để tự động cập nhật.`);
     } else if (res && res.ok) {
       alert(`Bạn đang dùng phiên bản mới nhất (v${res.current_version}).`);
     } else {

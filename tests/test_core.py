@@ -535,3 +535,64 @@ def test_network_error_formatting_and_scan_error_retry(tmp_path: Path):
     mgr._queue.join()
     assert job.error_message == ""
     assert dispatched == [("err1", False)]
+
+
+def test_updater_prefers_windows_setup_and_builds_silent_cmd(tmp_path: Path, monkeypatch):
+    import platform as plat
+    from core.autostart import build_autostart_command
+    from core.updater import build_installer_command, download_installer, pick_download_url
+
+    monkeypatch.setattr(plat, "system", lambda: "Windows")
+    assets = [
+        {"name": "DriveFlow.exe", "browser_download_url": "https://example.com/DriveFlow.exe"},
+        {"name": "DriveFlow-Setup.exe", "browser_download_url": "https://example.com/DriveFlow-Setup.exe"},
+        {"name": "DriveFlow-macOS-arm64.dmg", "browser_download_url": "https://example.com/mac.dmg"},
+    ]
+    assert pick_download_url(assets) == "https://example.com/DriveFlow-Setup.exe"
+
+    # Fallback to portable exe when older release has no Setup
+    assert pick_download_url([assets[0]]) == "https://example.com/DriveFlow.exe"
+
+    cmd_on = build_installer_command(tmp_path / "DriveFlow-Setup.exe", autostart_enabled=True)
+    assert "/SILENT" in cmd_on
+    assert "/CLOSEAPPLICATIONS" in cmd_on
+    assert "/MERGETASKS=desktopicon,autostart" in cmd_on
+
+    cmd_off = build_installer_command(tmp_path / "DriveFlow-Setup.exe", autostart_enabled=False)
+    assert "/MERGETASKS=desktopicon,!autostart" in cmd_off
+
+    assert "--minimized" in build_autostart_command()
+
+    # Verify download_installer validates PE MZ header and Content-Length against a local server
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    fake_pe = b"MZ" + b"\x90" * 4094
+    class SetupHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(fake_pe)))
+            self.end_headers()
+            self.wfile.write(fake_pe)
+
+    srv = HTTPServer(("127.0.0.1", 0), SetupHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        prog_events = []
+        dl_path = download_installer(
+            f"http://127.0.0.1:{port}/DriveFlow-Setup.exe",
+            version="2.5.0-test",
+            on_progress=lambda d, tot: prog_events.append((d, tot)),
+        )
+        assert dl_path.exists()
+        assert dl_path.read_bytes() == fake_pe
+        assert prog_events[-1] == (len(fake_pe), len(fake_pe))
+        dl_path.unlink(missing_ok=True)
+    finally:
+        srv.shutdown()
+        srv.server_close()

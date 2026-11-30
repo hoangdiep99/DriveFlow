@@ -26,11 +26,19 @@ jobs:
           if ($env:GOOGLE_CREDENTIALS_JSON) {
             Set-Content -Path "credentials.json" -Value $env:GOOGLE_CREDENTIALS_JSON -Encoding UTF8
           }
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
       - run: build\build_win.bat
       - uses: actions/upload-artifact@v4
         with:
           name: DriveFlow-Windows-x64
-          path: dist/DriveFlow.exe
+          path: |
+            dist/DriveFlow-Setup.exe
+            dist/DriveFlow.exe
 
   build-macos-arm64:
     runs-on: macos-latest

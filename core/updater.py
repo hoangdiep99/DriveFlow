@@ -1,21 +1,26 @@
-"""GitHub Releases auto-update checker for DriveFlow (Windows & macOS)."""
+"""GitHub Releases auto-update checker & 1-click Windows silent installer launcher."""
 
 from __future__ import annotations
 
+import os
 import platform
 import re
-from typing import Any
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 import requests
 
-from core.config import APP_VERSION
+from core.config import APP_VERSION, format_network_error_vi, maybe_enable_ipv4_fallback
 
 GITHUB_REPO = "hoangdiep99/DriveFlow"
 LANDING_PAGE_URL = "https://hoangdiep99.github.io/DriveFlow/"
 
 
 def parse_version(tag: str) -> tuple[int, ...]:
-    """Parse a semver tag like 'v2.4.0' into a comparable integer tuple."""
+    """Parse a semver tag like 'v2.5.0' into a comparable integer tuple."""
     nums = re.findall(r"\d+", tag or "")
     return tuple(int(n) for n in nums) if nums else (0,)
 
@@ -36,8 +41,11 @@ def pick_download_url(assets: list[dict[str, Any]], fallback_url: str = LANDING_
     machine = (platform.machine() or "").lower()
     asset_map = {a.get("name", ""): a.get("browser_download_url", "") for a in assets}
 
-    if system == "Windows" and asset_map.get("DriveFlow.exe"):
-        return asset_map["DriveFlow.exe"]
+    if system == "Windows":
+        if asset_map.get("DriveFlow-Setup.exe"):
+            return asset_map["DriveFlow-Setup.exe"]
+        if asset_map.get("DriveFlow.exe"):
+            return asset_map["DriveFlow.exe"]
     if system == "Darwin":
         if "arm" in machine or "aarch64" in machine:
             if asset_map.get("DriveFlow-macOS-arm64.dmg"):
@@ -61,7 +69,11 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: int = 8) -> d
         data = resp.json()
         latest_tag = data.get("tag_name") or ""
         has_update = is_newer_version(latest_tag, current_version)
-        download_url = pick_download_url(data.get("assets") or [], data.get("html_url") or LANDING_PAGE_URL)
+        assets = data.get("assets") or []
+        download_url = pick_download_url(assets, data.get("html_url") or LANDING_PAGE_URL)
+        can_auto_install = (
+            platform.system() == "Windows" and download_url.lower().endswith("-setup.exe")
+        )
         return {
             "ok": True,
             "has_update": has_update,
@@ -69,13 +81,110 @@ def check_for_updates(current_version: str = APP_VERSION, timeout: int = 8) -> d
             "latest_version": latest_tag.lstrip("v"),
             "tag": latest_tag,
             "download_url": download_url,
+            "can_auto_install": can_auto_install,
             "page_url": LANDING_PAGE_URL,
             "notes": (data.get("body") or "")[:300],
         }
     except Exception as exc:
+        maybe_enable_ipv4_fallback(exc)
         return {
             "ok": False,
             "has_update": False,
             "current_version": current_version,
             "error": str(exc),
         }
+
+
+def download_installer(
+    url: str,
+    version: str = "",
+    on_progress: Optional[Callable[[int, int], None]] = None,
+) -> Path:
+    """Download the Windows Inno Setup installer to %TEMP%\\DriveFlow-Update with integrity checks."""
+    update_dir = Path(tempfile.gettempdir()) / "DriveFlow-Update"
+    update_dir.mkdir(parents=True, exist_ok=True)
+    safe_ver = re.sub(r"[^0-9A-Za-z._-]", "", version or "latest") or "latest"
+    dest = update_dir / f"DriveFlow-Setup-{safe_ver}.exe"
+    part = dest.with_suffix(".exe.part")
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            with requests.get(
+                url,
+                headers={"User-Agent": f"DriveFlow/{APP_VERSION}"},
+                stream=True,
+                allow_redirects=True,
+                timeout=(12, 60),
+            ) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                last_cb = 0.0
+                first_two = b""
+
+                with open(part, "wb", buffering=512 * 1024) as f:
+                    for chunk in resp.iter_content(chunk_size=131072):
+                        if not chunk:
+                            continue
+                        if len(first_two) < 2:
+                            first_two += chunk[: 2 - len(first_two)]
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        now = time.monotonic()
+                        if on_progress and (now - last_cb >= 0.15 or (total and downloaded >= total)):
+                            last_cb = now
+                            on_progress(downloaded, total)
+
+                if first_two != b"MZ":
+                    part.unlink(missing_ok=True)
+                    raise RuntimeError("File tải về không phải bộ cài Windows hợp lệ.")
+                if total > 0 and downloaded != total:
+                    part.unlink(missing_ok=True)
+                    raise RuntimeError(f"Tải bộ cài chưa đầy đủ ({downloaded}/{total} byte).")
+
+                os.replace(part, dest)
+                if on_progress:
+                    on_progress(downloaded, total or downloaded)
+                return dest
+        except Exception as exc:
+            last_exc = exc
+            part.unlink(missing_ok=True)
+            maybe_enable_ipv4_fallback(exc)
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise RuntimeError(format_network_error_vi(exc)) from exc
+
+    assert last_exc is not None
+    raise last_exc
+
+
+def build_installer_command(installer_path: Path, autostart_enabled: bool = True) -> list[str]:
+    """Build Inno Setup silent-upgrade command line preserving desktop shortcut and autostart choice."""
+    tasks_arg = (
+        "/MERGETASKS=desktopicon,autostart"
+        if autostart_enabled
+        else "/MERGETASKS=desktopicon,!autostart"
+    )
+    return [
+        str(installer_path),
+        "/SILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/SP-",
+        "/CLOSEAPPLICATIONS",
+        "/FORCECLOSEAPPLICATIONS",
+        tasks_arg,
+    ]
+
+
+def launch_windows_installer(installer_path: Path, autostart_enabled: bool = True) -> None:
+    """Spawn the downloaded Inno Setup installer detached so it survives DriveFlow exiting."""
+    cmd = build_installer_command(installer_path, autostart_enabled=autostart_enabled)
+    flags = 0
+    if platform.system() == "Windows":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    subprocess.Popen(cmd, creationflags=flags, close_fds=True)

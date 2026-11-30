@@ -603,18 +603,28 @@
     // Live fetch release stats from GitHub API
     async function loadReleaseStats() {
       try {
-        const res = await fetch("https://api.github.com/repos/hoangdiep99/DriveFlow/releases");
+        const res = await fetch("https://api.github.com/repos/hoangdiep99/DriveFlow/releases?per_page=100");
         if (!res.ok) return;
         const releases = await res.json();
         if (!Array.isArray(releases) || !releases.length) return;
 
         let totalDl = 0;
+        let winTotalDl = 0;
+        let macArmTotalDl = 0;
+        let macIntelTotalDl = 0;
         releases.forEach((rel) => {
-          (rel.assets || []).forEach((a) => { totalDl += a.download_count || 0; });
+          (rel.assets || []).forEach((a) => {
+            const cnt = a.download_count || 0;
+            const name = (a.name || "").toLowerCase();
+            totalDl += cnt;
+            if (name.endsWith(".exe")) winTotalDl += cnt;
+            else if (name.includes("arm64")) macArmTotalDl += cnt;
+            else if (name.includes("x86_64")) macIntelTotalDl += cnt;
+          });
         });
 
         const latest = releases[0];
-        const tag = latest.tag_name || "v2.3.0";
+        const tag = latest.tag_name || "v2.5.0";
         document.getElementById("totalDownloads").textContent = totalDl.toLocaleString("vi-VN");
         document.getElementById("latestVersion").textContent = tag;
         document.getElementById("versionPill").textContent = `Phiên bản mới nhất ${tag} · Miễn phí 100%`;
@@ -627,9 +637,8 @@
         const winPort = assetMap["DriveFlow.exe"];
         const winPrimary = winSetup || winPort;
         if (winPrimary) {
-          const winCount = (winSetup?.download_count || 0) + (winPort?.download_count || 0);
           document.getElementById("sizeWin").textContent = `${fmtMB(winPrimary.size)}${winSetup ? " · Tự cập nhật 1 chạm" : ""}`;
-          document.getElementById("dlWin").textContent = `Lượt tải: ${winCount.toLocaleString("vi-VN")}`;
+          document.getElementById("dlWin").textContent = `Lượt tải: ${winTotalDl.toLocaleString("vi-VN")}`;
           document.getElementById("linkWin").href = winPrimary.browser_download_url;
           if (!isMac) primaryBtn.href = winPrimary.browser_download_url;
         }
@@ -639,14 +648,14 @@
         if (assetMap["DriveFlow-macOS-arm64.dmg"]) {
           const a = assetMap["DriveFlow-macOS-arm64.dmg"];
           document.getElementById("sizeMacArm").textContent = fmtMB(a.size);
-          document.getElementById("dlMacArm").textContent = `Lượt tải: ${a.download_count.toLocaleString("vi-VN")}`;
+          document.getElementById("dlMacArm").textContent = `Lượt tải: ${macArmTotalDl.toLocaleString("vi-VN")}`;
           document.getElementById("linkMacArm").href = a.browser_download_url;
           if (isMac) primaryBtn.href = a.browser_download_url;
         }
         if (assetMap["DriveFlow-macOS-x86_64.dmg"]) {
           const a = assetMap["DriveFlow-macOS-x86_64.dmg"];
           document.getElementById("sizeMacIntel").textContent = fmtMB(a.size);
-          document.getElementById("dlMacIntel").textContent = `Lượt tải: ${a.download_count.toLocaleString("vi-VN")}`;
+          document.getElementById("dlMacIntel").textContent = `Lượt tải: ${macIntelTotalDl.toLocaleString("vi-VN")}`;
           document.getElementById("linkMacIntel").href = a.browser_download_url;
         }
       } catch (_) {}

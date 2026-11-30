@@ -10,7 +10,7 @@ import random
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -72,10 +72,10 @@ class BandwidthLimiter:
 
 
 def compute_file_md5(path: Path) -> str:
-    """Compute hex MD5 checksum of a local file."""
+    """Compute hex MD5 checksum of a local file using 1 MiB buffered reads."""
     h = hashlib.md5()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
 
@@ -93,6 +93,7 @@ class FileTask:
     export_ext: str = ""
     local_path: Optional[Path] = None
     is_duplicate_renamed: bool = False
+    reported_bytes: int = 0
 
 
 @dataclass
@@ -175,7 +176,7 @@ def resolve_unique_path(
         existing: set[str] = set()
         if directory.exists():
             for p in directory.iterdir():
-                if not p.name.endswith(".part"):
+                if not p.name.endswith((".part", ".part.meta", ".part.meta.tmp")):
                     existing.add(p.name.lower())
         used_names[directory] = existing
 
@@ -204,7 +205,25 @@ def resolve_unique_path(
 
 
 class DownloadManager:
-    """Manages queued Drive download jobs, pause/resume, MD5 verification, and instant cancel."""
+    """Manages queued Drive download jobs, multi-stream range downloads, pause/resume, MD5 verification, and instant cancel."""
+
+    DOWNLOAD_CHUNK_SIZE = 256 * 1024        # 256 KiB socket read chunks
+    MULTISTREAM_MIN_SIZE = 32 * 1024 * 1024  # 32 MiB threshold for parallel HTTP Range streams
+    MULTISTREAM_MAX_STREAMS = 8              # Up to 8 parallel streams per large file (IDM-style)
+    SCAN_MAX_WORKERS = 5                     # Parallel subfolder scanning threads
+
+    @classmethod
+    def choose_stream_count(cls, file_size: int, workers: int, total_tasks: int) -> int:
+        """Select optimal parallel HTTP Range stream count for a file download."""
+        if file_size < cls.MULTISTREAM_MIN_SIZE or workers <= 1:
+            return 1
+        if total_tasks <= 1:
+            return min(cls.MULTISTREAM_MAX_STREAMS, max(2, workers))
+        if total_tasks <= 3:
+            return min(4, max(2, workers))
+        if file_size >= 128 * 1024 * 1024:
+            return min(3, max(2, workers // 2))
+        return 1
 
     def __init__(
         self,
@@ -244,30 +263,48 @@ class DownloadManager:
         self.reserve_bandwidth_pct = max(0, min(60, int(reserve_pct if reserve_pct is not None else 20)))
 
     def _probe_auto_bandwidth(self) -> tuple[int, float]:
-        """Measure quick network throughput to Google CDN and reserve headroom for other apps."""
+        """Measure true wire throughput to Google CDN (excluding handshake latency) and reserve headroom."""
         try:
             sess = self._get_http_session()
-            t0 = time.monotonic()
-            resp = sess.get("https://dl.google.com/dl/android/studio/ide-zips/2023.1.1.26/android-studio-2023.1.1.26-windows.exe", headers={"Range": "bytes=0-1048575"}, stream=True, timeout=4)
+            resp = sess.get(
+                "https://dl.google.com/dl/android/studio/ide-zips/2023.1.1.26/android-studio-2023.1.1.26-windows.exe",
+                headers={"Range": "bytes=0-4194303"},
+                stream=True,
+                timeout=4,
+            )
+            t0: Optional[float] = None
             received = 0
-            for chunk in resp.iter_content(chunk_size=65536):
+            probe_start = time.monotonic()
+            for chunk in resp.iter_content(chunk_size=131072):
+                if not chunk:
+                    continue
+                if t0 is None:
+                    # Start timing AFTER first payload packet arrives to exclude DNS/TCP/TLS RTT
+                    t0 = time.monotonic()
+                    continue
                 received += len(chunk)
-                if received >= 524288 or (time.monotonic() - t0) > 1.8:
+                if received >= 3 * 1024 * 1024 or (time.monotonic() - t0) >= 1.5:
+                    break
+                if (time.monotonic() - probe_start) >= 3.0:
                     break
             resp.close()
+            if t0 is None or received <= 0:
+                return 6, 0.0
             dt = max(0.05, time.monotonic() - t0)
             measured_mbps = (received / (1024 * 1024)) / dt
-            if measured_mbps <= 0.2:
-                return 3, 0.0
+            if measured_mbps <= 0.3:
+                return 4, 0.0
             usable_mbps = measured_mbps * (1.0 - (self.reserve_bandwidth_pct / 100.0))
-            workers = 8 if usable_mbps >= 25 else (6 if usable_mbps >= 10 else 4)
+            workers = (
+                10 if usable_mbps >= 40 else (8 if usable_mbps >= 20 else (6 if usable_mbps >= 8 else 4))
+            )
             self._log(
                 "info",
                 f"Tự động đo mạng: ~{measured_mbps:.1f} MB/s → dùng {workers} luồng, giới hạn {usable_mbps:.1f} MB/s (chừa {self.reserve_bandwidth_pct}% cho app khác).",
             )
             return workers, usable_mbps
         except Exception:
-            return 5, 0.0
+            return 6, 0.0
 
     def _log(self, level: str, message: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -691,11 +728,12 @@ class DownloadManager:
         session_bytes = [0]
         ema_speed = [0.0]
 
-        def on_chunk(nbytes: int) -> None:
+        def on_chunk(nbytes: int, counted_for_speed: bool = True) -> None:
             with progress_lock:
-                job.downloaded_bytes += nbytes
-                speed_window[1] += nbytes
-                session_bytes[0] += nbytes
+                job.downloaded_bytes = max(0, job.downloaded_bytes + nbytes)
+                if counted_for_speed and nbytes > 0:
+                    speed_window[1] += nbytes
+                    session_bytes[0] += nbytes
                 now = time.time()
                 dt = now - speed_window[0]
                 if dt >= 0.5:
@@ -716,9 +754,17 @@ class DownloadManager:
                     last_emit[0] = now
                     self._emit_jobs()
 
+        total_tasks = len(final_tasks)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             future_map = {
-                pool.submit(self._download_one, job, t, api_key, on_chunk): t
+                pool.submit(
+                    self._download_one,
+                    job,
+                    t,
+                    api_key,
+                    on_chunk,
+                    self.choose_stream_count(t.size, workers, total_tasks),
+                ): t
                 for t in final_tasks
             }
             for fut in as_completed(future_map):
@@ -803,76 +849,99 @@ class DownloadManager:
             self._emit_jobs()
 
         tasks: list[FileTask] = []
+        scan_lock = threading.Lock()
         scan_state = [time.monotonic()]
-        self._walk_api_folder(job, meta["id"], root_dir, "", tasks, api_key, emit=emit, scan_state=scan_state)
-        return tasks
+        first_error: list[Exception] = []
 
-    def _walk_api_folder(
-        self,
-        job: DownloadJob,
-        folder_id: str,
-        local_dir: Path,
-        rel_prefix: str,
-        tasks: list[FileTask],
-        api_key: str,
-        emit: bool = True,
-        scan_state: Optional[list[float]] = None,
-    ) -> None:
-        if self._is_stopped(job):
-            return
-        service = self.auth.get_service(api_key=api_key)
-        page_token: Optional[str] = None
-        subfolders: list[tuple[str, Path, str]] = []
-
-        while True:
+        def list_one_folder(
+            folder_id: str, local_dir: Path, rel_prefix: str
+        ) -> list[tuple[str, Path, str]]:
             if self._is_stopped(job):
-                return
-            resp = (
-                service.files()
-                .list(
-                    q=f"'{folder_id}' in parents and trashed = false",
-                    fields="nextPageToken, files(id, name, mimeType, size, md5Checksum, shortcutDetails)",
-                    pageSize=1000,
-                    pageToken=page_token,
-                    supportsAllDrives=True,
-                    includeItemsFromAllDrives=True,
-                )
-                .execute()
-            )
-            for item in resp.get("files", []):
-                mime = item.get("mimeType", "")
-                if mime == SHORTCUT_MIME:
-                    sc = item.get("shortcutDetails") or {}
-                    item_id = sc.get("targetId")
-                    mime = sc.get("targetMimeType", mime)
-                    if not item_id:
-                        continue
-                    item = {**item, "id": item_id, "mimeType": mime}
+                return []
+            svc = self.auth.get_service(api_key=api_key)
+            page_token: Optional[str] = None
+            subfolders: list[tuple[str, Path, str]] = []
 
-                if mime == FOLDER_MIME:
-                    sub_name = sanitize_filename(item.get("name") or item["id"])
-                    next_rel = f"{rel_prefix}/{sub_name}" if rel_prefix else sub_name
-                    subfolders.append((item["id"], local_dir / sub_name, next_rel))
-                else:
-                    fname = item.get("name") or item["id"]
-                    rel = f"{rel_prefix}/{fname}" if rel_prefix else fname
-                    task = self._meta_to_task(item, local_dir, rel, job.export_google_docs)
-                    if task:
-                        tasks.append(task)
+            while True:
+                if self._is_stopped(job):
+                    return []
+                resp = (
+                    svc.files()
+                    .list(
+                        q=f"'{folder_id}' in parents and trashed = false",
+                        fields="nextPageToken, files(id, name, mimeType, size, md5Checksum, shortcutDetails)",
+                        pageSize=1000,
+                        pageToken=page_token,
+                        supportsAllDrives=True,
+                        includeItemsFromAllDrives=True,
+                    )
+                    .execute()
+                )
+                page_tasks: list[FileTask] = []
+                for item in resp.get("files", []):
+                    mime = item.get("mimeType", "")
+                    if mime == SHORTCUT_MIME:
+                        sc = item.get("shortcutDetails") or {}
+                        item_id = sc.get("targetId")
+                        mime = sc.get("targetMimeType", mime)
+                        if not item_id:
+                            continue
+                        item = {**item, "id": item_id, "mimeType": mime}
+
+                    if mime == FOLDER_MIME:
+                        sub_name = sanitize_filename(item.get("name") or item["id"])
+                        next_rel = f"{rel_prefix}/{sub_name}" if rel_prefix else sub_name
+                        subfolders.append((item["id"], local_dir / sub_name, next_rel))
+                    else:
+                        fname = item.get("name") or item["id"]
+                        rel = f"{rel_prefix}/{fname}" if rel_prefix else fname
+                        task = self._meta_to_task(item, local_dir, rel, job.export_google_docs)
+                        if task:
+                            page_tasks.append(task)
+
+                if page_tasks:
+                    should_emit = False
+                    with scan_lock:
+                        tasks.extend(page_tasks)
                         if emit:
                             job.total_files = len(tasks)
-                            job.total_bytes += task.size
+                            job.total_bytes += sum(t.size for t in page_tasks)
                             now = time.monotonic()
-                            if scan_state is not None and now - scan_state[0] >= 0.35:
+                            if now - scan_state[0] >= 0.35:
                                 scan_state[0] = now
-                                self._emit_jobs()
+                                should_emit = True
+                    if should_emit:
+                        self._emit_jobs()
 
-            page_token = resp.get("nextPageToken")
-            if not page_token:
-                break
+                page_token = resp.get("nextPageToken")
+                if not page_token:
+                    break
+            return subfolders
 
-        for sub_id, sub_path, sub_rel in subfolders:
-            self._walk_api_folder(job, sub_id, sub_path, sub_rel, tasks, api_key, emit=emit, scan_state=scan_state)
+        with ThreadPoolExecutor(max_workers=self.SCAN_MAX_WORKERS) as pool:
+            pending = {pool.submit(list_one_folder, meta["id"], root_dir, "")}
+            while pending:
+                if self._is_stopped(job):
+                    for fut in pending:
+                        fut.cancel()
+                    break
+                done_batch, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in done_batch:
+                    try:
+                        subs = fut.result()
+                    except Exception as exc:
+                        if not first_error:
+                            first_error.append(exc)
+                        continue
+                    if not self._is_stopped(job):
+                        for sub_id, sub_path, sub_rel in subs:
+                            pending.add(pool.submit(list_one_folder, sub_id, sub_path, sub_rel))
+
+        if first_error and not self._is_stopped(job):
+            raise first_error[0]
+
+        tasks.sort(key=lambda t: (t.relative_path or t.name).lower())
+        return tasks
 
     def _meta_to_task(
         self, meta: dict[str, Any], local_dir: Path, rel_path: str, export_google_docs: bool
@@ -971,18 +1040,284 @@ class DownloadManager:
                     )
                 )
 
+    @staticmethod
+    def _build_api_download_request(
+        task: FileTask,
+        token: Optional[str],
+        api_key: str,
+        acknowledge_abuse: bool = False,
+    ) -> tuple[str, dict[str, str], dict[str, str]]:
+        headers: dict[str, str] = {}
+        params: dict[str, str] = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        elif api_key:
+            params["key"] = api_key
+
+        if task.export_mime:
+            url = f"https://www.googleapis.com/drive/v3/files/{task.file_id}/export"
+            params["mimeType"] = task.export_mime
+        else:
+            url = f"https://www.googleapis.com/drive/v3/files/{task.file_id}"
+            params["alt"] = "media"
+            params["supportsAllDrives"] = "true"
+            if acknowledge_abuse:
+                params["acknowledgeAbuse"] = "true"
+        return url, headers, params
+
+    def _download_multistream(
+        self,
+        job: DownloadJob,
+        task: FileTask,
+        api_key: str,
+        on_chunk: Callable[..., None],
+        num_streams: int,
+    ) -> Optional[tuple[bool, str]]:
+        """
+        Download a large file via parallel HTTP Range streams writing directly into `.part`.
+        Returns (ok, err), or None to signal graceful fallback to single-stream download.
+        """
+        assert task.local_path is not None
+        part_path = task.local_path.with_name(task.local_path.name + ".part")
+        state_path = part_path.with_name(part_path.name + ".meta")
+        tmp_state_path = state_path.with_name(state_path.name + ".tmp")
+
+        # Preserve compatibility if a single-stream .part already exists without .meta
+        if part_path.exists() and not state_path.exists():
+            return None
+
+        meta_lock = threading.Lock()
+        task_lock = threading.Lock()
+        segments: list[list[int]] = []
+        loaded_resume = False
+
+        if part_path.exists() and state_path.exists():
+            try:
+                raw = json.loads(state_path.read_text(encoding="utf-8"))
+                saved_segs = raw.get("segments")
+                if (
+                    raw.get("size") == task.size
+                    and part_path.stat().st_size == task.size
+                    and isinstance(saved_segs, list)
+                    and len(saved_segs) >= 2
+                    and all(
+                        isinstance(s, list)
+                        and len(s) == 3
+                        and 0 <= s[0] <= s[2] <= s[1] + 1 <= task.size
+                        for s in saved_segs
+                    )
+                ):
+                    segments = [[int(s[0]), int(s[1]), int(s[2])] for s in saved_segs]
+                    loaded_resume = True
+            except Exception:
+                loaded_resume = False
+
+        if not loaded_resume:
+            base = task.size // num_streams
+            segments = []
+            for idx in range(num_streams):
+                s_start = idx * base
+                s_end = (task.size - 1) if idx == num_streams - 1 else ((idx + 1) * base - 1)
+                segments.append([s_start, s_end, s_start])
+            with open(part_path, "wb") as f:
+                f.truncate(task.size)
+
+        def save_state() -> None:
+            payload = json.dumps({"size": task.size, "segments": segments})
+            tmp_state_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_state_path, state_path)
+
+        with meta_lock:
+            save_state()
+
+        if loaded_resume:
+            already_done = sum(s[2] - s[0] for s in segments)
+            with task_lock:
+                delta = already_done - task.reported_bytes
+                if delta > 0:
+                    on_chunk(delta, counted_for_speed=False)
+                    task.reported_bytes += delta
+
+        pending_segs = [s for s in segments if s[2] <= s[1]]
+        range_unsupported = threading.Event()
+        last_save = [time.monotonic()]
+        stream_reported = [0]
+
+        def run_segment(seg: list[int]) -> tuple[bool, str]:
+            sess = self._get_http_session()
+            ack_abuse = False
+            consecutive_errors = 0
+
+            while seg[2] <= seg[1] and consecutive_errors < 5:
+                if self._is_stopped(job) or range_unsupported.is_set():
+                    return False, ""
+                try:
+                    token = self.auth.get_access_token()
+                    url, headers, params = self._build_api_download_request(
+                        task, token, api_key, acknowledge_abuse=ack_abuse
+                    )
+                    headers["Range"] = f"bytes={seg[2]}-{seg[1]}"
+                    resp = sess.get(url, headers=headers, params=params, stream=True, timeout=(30, 60))
+
+                    if resp.status_code == 401 and token:
+                        resp.close()
+                        self.auth.force_refresh_token()
+                        raise RuntimeError("HTTP 401 (đang làm mới token)")
+
+                    if resp.status_code == 403 and not ack_abuse:
+                        body_preview = ""
+                        try:
+                            body_preview = resp.text[:400]
+                        except Exception:
+                            pass
+                        resp.close()
+                        if "cannotDownloadAbusiveFile" in body_preview:
+                            ack_abuse = True
+                            continue
+                        raise RuntimeError("HTTP 403 (không có quyền tải file)")
+
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        resp.close()
+                        raise RuntimeError(f"HTTP {resp.status_code}")
+
+                    if resp.status_code == 200:
+                        resp.close()
+                        range_unsupported.set()
+                        return False, "RANGE_UNSUPPORTED"
+
+                    resp.raise_for_status()
+
+                    progressed = 0
+                    with open(part_path, "r+b", buffering=512 * 1024) as f:
+                        f.seek(seg[2])
+                        for chunk in resp.iter_content(chunk_size=self.DOWNLOAD_CHUNK_SIZE):
+                            if self._is_stopped(job) or range_unsupported.is_set():
+                                f.flush()
+                                resp.close()
+                                return False, ""
+                            if not chunk:
+                                continue
+                            max_need = seg[1] - seg[2] + 1
+                            if max_need <= 0:
+                                break
+                            if len(chunk) > max_need:
+                                chunk = chunk[:max_need]
+                            self.limiter.consume(len(chunk), lambda: self._is_stopped(job))
+                            f.write(chunk)
+                            seg[2] += len(chunk)
+                            progressed += len(chunk)
+                            with task_lock:
+                                task.reported_bytes += len(chunk)
+                                stream_reported[0] += len(chunk)
+                            on_chunk(len(chunk))
+
+                            now = time.monotonic()
+                            if now - last_save[0] >= 2.0:
+                                with meta_lock:
+                                    if now - last_save[0] >= 2.0:
+                                        f.flush()
+                                        save_state()
+                                        last_save[0] = now
+                        f.flush()
+                    resp.close()
+
+                    if progressed > 0:
+                        consecutive_errors = 0
+                    if seg[2] <= seg[1]:
+                        raise RuntimeError("Luồng tải bị ngắt sớm, đang nối tiếp...")
+                except Exception as exc:
+                    if self._is_stopped(job) or range_unsupported.is_set():
+                        return False, ""
+                    consecutive_errors += 1
+                    if consecutive_errors < 5:
+                        time.sleep(min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.5)))
+                        continue
+                    return False, f"Lỗi tải '{task.name}': {exc}"
+
+            return seg[2] > seg[1], ""
+
+        errors: list[str] = []
+        if pending_segs:
+            self._log(
+                "info",
+                f"Tải đa luồng '{task.name}': {len(pending_segs)} kết nối song song"
+                + (" (tiếp tục)" if loaded_resume else "")
+                + ".",
+            )
+            with ThreadPoolExecutor(max_workers=len(pending_segs)) as seg_pool:
+                futs = [seg_pool.submit(run_segment, seg) for seg in pending_segs]
+                for fut in as_completed(futs):
+                    ok, err = fut.result()
+                    if not ok and err:
+                        errors.append(err)
+
+        if range_unsupported.is_set():
+            with task_lock:
+                if stream_reported[0]:
+                    on_chunk(-stream_reported[0], counted_for_speed=False)
+                    task.reported_bytes = max(0, task.reported_bytes - stream_reported[0])
+            part_path.unlink(missing_ok=True)
+            state_path.unlink(missing_ok=True)
+            tmp_state_path.unlink(missing_ok=True)
+            return None
+
+        if job.cancel_event.is_set():
+            part_path.unlink(missing_ok=True)
+            state_path.unlink(missing_ok=True)
+            tmp_state_path.unlink(missing_ok=True)
+            return False, ""
+
+        if job.pause_event.is_set():
+            with meta_lock:
+                save_state()
+            return False, ""
+
+        if errors or not all(s[2] == s[1] + 1 for s in segments):
+            with meta_lock:
+                save_state()
+            return False, (errors[0] if errors else f"Tải chưa đủ mảnh cho '{task.name}'")
+
+        if part_path.stat().st_size != task.size:
+            part_path.unlink(missing_ok=True)
+            state_path.unlink(missing_ok=True)
+            return False, f"Kích thước không khớp cho {task.name}"
+
+        if job.verify_md5 and task.md5_checksum:
+            actual_md5 = compute_file_md5(part_path)
+            if actual_md5 != task.md5_checksum:
+                part_path.unlink(missing_ok=True)
+                state_path.unlink(missing_ok=True)
+                return False, f"MD5 không khớp cho {task.name}"
+
+        state_path.unlink(missing_ok=True)
+        tmp_state_path.unlink(missing_ok=True)
+        os.replace(part_path, task.local_path)
+        return True, ""
+
     def _download_one(
         self,
         job: DownloadJob,
         task: FileTask,
         api_key: str,
-        on_chunk: Callable[[int], None],
+        on_chunk: Callable[..., None],
+        stream_count: int = 1,
     ) -> tuple[bool, str]:
         assert task.local_path is not None
         part_path = task.local_path.with_name(task.local_path.name + ".part")
         sess = self._get_http_session()
 
-        for attempt in range(4):
+        # Use IDM-style parallel HTTP Range streams for large API-backed files
+        if stream_count >= 2 and task.size >= self.MULTISTREAM_MIN_SIZE and not task.export_mime:
+            token = self.auth.get_access_token()
+            if token or api_key:
+                ms_result = self._download_multistream(job, task, api_key, on_chunk, stream_count)
+                if ms_result is not None:
+                    return ms_result
+
+        consecutive_errors = 0
+        ack_abuse = False
+
+        while consecutive_errors < 5:
             if job.cancel_event.is_set():
                 part_path.unlink(missing_ok=True)
                 return False, ""
@@ -998,26 +1333,31 @@ class DownloadManager:
                 existing_bytes = 0
                 if part_path.exists() and task.size > 0 and not task.export_mime:
                     existing_bytes = part_path.stat().st_size
-                    if 0 < existing_bytes < task.size:
+                    if existing_bytes == task.size:
+                        # Previously finished writing .part before rename; verify & finalize immediately
+                        if not (job.verify_md5 and task.md5_checksum) or (
+                            compute_file_md5(part_path) == task.md5_checksum
+                        ):
+                            delta = task.size - task.reported_bytes
+                            if delta > 0:
+                                on_chunk(delta, counted_for_speed=False)
+                                task.reported_bytes += delta
+                            os.replace(part_path, task.local_path)
+                            return True, ""
+                        part_path.unlink(missing_ok=True)
+                        existing_bytes = 0
+                    elif 0 < existing_bytes < task.size:
                         headers["Range"] = f"bytes={existing_bytes}-"
                     else:
+                        part_path.unlink(missing_ok=True)
                         existing_bytes = 0
 
                 if token or api_key:
-                    if token:
-                        headers["Authorization"] = f"Bearer {token}"
-                    elif api_key:
-                        params["key"] = api_key
-
-                    if task.export_mime:
-                        url = f"https://www.googleapis.com/drive/v3/files/{task.file_id}/export"
-                        params["mimeType"] = task.export_mime
-                    else:
-                        url = f"https://www.googleapis.com/drive/v3/files/{task.file_id}"
-                        params["alt"] = "media"
-                        params["supportsAllDrives"] = "true"
-
-                    resp = sess.get(url, headers=headers, params=params, stream=True, timeout=30)
+                    url, api_headers, params = self._build_api_download_request(
+                        task, token, api_key, acknowledge_abuse=ack_abuse
+                    )
+                    headers.update(api_headers)
+                    resp = sess.get(url, headers=headers, params=params, stream=True, timeout=(30, 60))
                 else:
                     resp = resolve_public_download_response(task.file_id, sess, timeout=30)
                     if not task.is_duplicate_renamed and task.local_path.name.startswith("file_"):
@@ -1032,6 +1372,18 @@ class DownloadManager:
                     self.auth.force_refresh_token()
                     raise RuntimeError("HTTP 401 (đang làm mới token)")
 
+                if resp.status_code == 403 and (token or api_key) and not ack_abuse:
+                    body_preview = ""
+                    try:
+                        body_preview = resp.text[:400]
+                    except Exception:
+                        pass
+                    resp.close()
+                    if "cannotDownloadAbusiveFile" in body_preview:
+                        ack_abuse = True
+                        continue
+                    raise RuntimeError("HTTP 403 (không có quyền tải file)")
+
                 if resp.status_code in (429, 500, 502, 503, 504):
                     resp.close()
                     raise RuntimeError(f"HTTP {resp.status_code}")
@@ -1041,9 +1393,25 @@ class DownloadManager:
                 is_resumed = resp.status_code == 206 and existing_bytes > 0
                 file_mode = "ab" if is_resumed else "wb"
                 bytes_written = existing_bytes if is_resumed else 0
+                if is_resumed:
+                    delta = existing_bytes - task.reported_bytes
+                    if delta > 0:
+                        on_chunk(delta, counted_for_speed=False)
+                        task.reported_bytes += delta
+                elif task.reported_bytes > 0:
+                    on_chunk(-task.reported_bytes, counted_for_speed=False)
+                    task.reported_bytes = 0
 
-                with open(part_path, file_mode) as f:
-                    for chunk in resp.iter_content(chunk_size=65536):
+                # On-the-fly streaming MD5 for fresh single-stream downloads (zero post-download disk re-read)
+                live_md5 = (
+                    hashlib.md5()
+                    if (not is_resumed and job.verify_md5 and task.md5_checksum)
+                    else None
+                )
+
+                progressed = 0
+                with open(part_path, file_mode, buffering=1024 * 1024) as f:
+                    for chunk in resp.iter_content(chunk_size=self.DOWNLOAD_CHUNK_SIZE):
                         if job.cancel_event.is_set():
                             resp.close()
                             f.close()
@@ -1055,19 +1423,31 @@ class DownloadManager:
                         if chunk:
                             self.limiter.consume(len(chunk), lambda: self._is_stopped(job))
                             f.write(chunk)
+                            if live_md5 is not None:
+                                live_md5.update(chunk)
                             bytes_written += len(chunk)
+                            progressed += len(chunk)
+                            task.reported_bytes += len(chunk)
                             on_chunk(len(chunk))
 
                 resp.close()
 
+                if progressed > 0:
+                    consecutive_errors = 0
+
                 if task.size > 0 and bytes_written != task.size:
-                    part_path.unlink(missing_ok=True)
+                    if bytes_written > task.size:
+                        part_path.unlink(missing_ok=True)
+                        raise RuntimeError(
+                            f"Kích thước vượt mức ({bytes_written} > {task.size}) cho {task.name}"
+                        )
+                    # Keep incomplete .part so the next retry seamlessly HTTP Range-resumes!
                     raise RuntimeError(
-                        f"Kích thước không khớp ({bytes_written} != {task.size}) cho {task.name}"
+                        f"Kết nối ngắt sớm ({bytes_written}/{task.size} byte) cho {task.name}, đang nối tiếp..."
                     )
 
                 if job.verify_md5 and task.md5_checksum:
-                    actual_md5 = compute_file_md5(part_path)
+                    actual_md5 = live_md5.hexdigest() if live_md5 is not None else compute_file_md5(part_path)
                     if actual_md5 != task.md5_checksum:
                         part_path.unlink(missing_ok=True)
                         raise RuntimeError(f"MD5 không khớp cho {task.name}")
@@ -1081,8 +1461,9 @@ class DownloadManager:
                     return False, ""
                 if job.pause_event.is_set():
                     return False, ""
-                if attempt < 3:
-                    delay = (1.5 ** attempt) + random.uniform(0.1, 0.6)
+                consecutive_errors += 1
+                if consecutive_errors < 5:
+                    delay = min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.6))
                     time.sleep(delay)
                     continue
                 return False, f"Lỗi tải '{task.name}': {exc}"

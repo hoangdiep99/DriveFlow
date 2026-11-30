@@ -289,3 +289,214 @@ def test_streaming_upload_resumes_and_preserves_exact_bytes(tmp_path: Path, monk
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_download_choose_stream_count():
+    from core.downloader import DownloadManager
+
+    # Small file (< 32 MiB) -> 1 stream
+    assert DownloadManager.choose_stream_count(10 * 1024 * 1024, 6, 1) == 1
+    # Single huge 34 GiB file -> scales with workers up to 8 streams
+    assert DownloadManager.choose_stream_count(34 * 1024**3, 6, 1) == 6
+    assert DownloadManager.choose_stream_count(34 * 1024**3, 12, 1) == 8
+    # 2 large files -> 4 streams each
+    assert DownloadManager.choose_stream_count(5 * 1024**3, 6, 2) == 4
+    # 500 x 30 MiB RAW photos -> 1 stream per file (already parallel across files)
+    assert DownloadManager.choose_stream_count(30 * 1024**2, 6, 500) == 1
+    # Giant 500 MiB video inside a large folder -> 3 streams
+    assert DownloadManager.choose_stream_count(500 * 1024**2, 6, 500) == 3
+
+
+def test_multistream_download_with_retry_and_exact_md5(tmp_path: Path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import re
+    import threading
+    from core.downloader import DownloadJob, DownloadManager, FileTask
+    from core.drive_parser import DriveTarget
+
+    payload = bytes((i * 17 + 13) % 256 for i in range(1024 * 1024))  # 1 MiB
+    expected_md5 = hashlib.md5(payload).hexdigest()
+    state = {"lock": threading.Lock(), "range_hits": 0, "fail_once": True}
+
+    class MockRangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            rng = self.headers.get("Range", "")
+            m = re.match(r"bytes=(\d+)-(\d*)", rng)
+            assert m, f"Expected Range header, got: {rng}"
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else len(payload) - 1
+
+            with state["lock"]:
+                state["range_hits"] += 1
+                should_fail = state["fail_once"] and start > 0
+                if should_fail:
+                    state["fail_once"] = False
+
+            if should_fail:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            body = payload[start : end + 1]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockRangeHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        class DummyAuth:
+            def get_access_token(self):
+                return "fake-token"
+
+            def force_refresh_token(self):
+                return "fake-token"
+
+        mgr = DownloadManager(auth=DummyAuth(), on_event=lambda *_: None, get_api_key=lambda: "")
+        monkeypatch.setattr(mgr, "MULTISTREAM_MIN_SIZE", 512 * 1024)
+        monkeypatch.setattr(
+            mgr,
+            "_build_api_download_request",
+            lambda task, token, api_key, acknowledge_abuse=False: (
+                f"http://127.0.0.1:{port}/files/{task.file_id}",
+                {"Authorization": f"Bearer {token}"},
+                {},
+            ),
+        )
+
+        out_file = tmp_path / "archive.rar"
+        job = DownloadJob(
+            job_id="d1",
+            target=DriveTarget(original_url="https://drive.google.com/file/d/abc/view", item_id="abc", kind_hint="file"),
+            dest_root=str(tmp_path),
+            total_files=1,
+            total_bytes=len(payload),
+            verify_md5=True,
+        )
+        task = FileTask(
+            file_id="abc",
+            name="archive.rar",
+            mime_type="application/octet-stream",
+            size=len(payload),
+            local_dir=tmp_path,
+            local_path=out_file,
+            md5_checksum=expected_md5,
+        )
+
+        def on_chunk(nbytes: int, counted_for_speed: bool = True) -> None:
+            job.downloaded_bytes = max(0, job.downloaded_bytes + nbytes)
+
+        ok, err = mgr._download_one(job, task, "", on_chunk, stream_count=4)
+        assert ok is True, f"Download failed: {err}"
+        assert out_file.exists()
+        assert out_file.read_bytes() == payload
+        assert job.downloaded_bytes == len(payload)
+        assert state["range_hits"] >= 5  # 4 streams + 1 retried 503 stream
+        assert not out_file.with_name(out_file.name + ".part").exists()
+        assert not out_file.with_name(out_file.name + ".part.meta").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_single_stream_keeps_part_on_early_disconnect_and_resumes(tmp_path: Path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import re
+    import threading
+    from core.downloader import DownloadJob, DownloadManager, FileTask
+    from core.drive_parser import DriveTarget
+
+    payload = bytes((i * 29 + 3) % 256 for i in range(512 * 1024))
+    expected_md5 = hashlib.md5(payload).hexdigest()
+    half = len(payload) // 2
+    state = {"calls": 0, "resumed_from": None}
+
+    class CutMidwayHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            state["calls"] += 1
+            rng = self.headers.get("Range", "")
+            if state["calls"] == 1:
+                # Deliberately send only half of payload and close early
+                self.send_response(200)
+                self.send_header("Content-Length", str(half))
+                self.end_headers()
+                self.wfile.write(payload[:half])
+                return
+
+            m = re.match(r"bytes=(\d+)-", rng)
+            assert m, f"Expected resume Range header, got: {rng}"
+            start = int(m.group(1))
+            state["resumed_from"] = start
+            rest = payload[start:]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+            self.send_header("Content-Length", str(len(rest)))
+            self.end_headers()
+            self.wfile.write(rest)
+
+    server = HTTPServer(("127.0.0.1", 0), CutMidwayHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        class DummyAuth:
+            def get_access_token(self):
+                return "fake-token"
+
+            def force_refresh_token(self):
+                return "fake-token"
+
+        mgr = DownloadManager(auth=DummyAuth(), on_event=lambda *_: None, get_api_key=lambda: "")
+        monkeypatch.setattr(
+            mgr,
+            "_build_api_download_request",
+            lambda task, token, api_key, acknowledge_abuse=False: (
+                f"http://127.0.0.1:{port}/files/{task.file_id}",
+                {"Authorization": f"Bearer {token}"},
+                {},
+            ),
+        )
+
+        out_file = tmp_path / "photo.nef"
+        job = DownloadJob(
+            job_id="d2",
+            target=DriveTarget(original_url="https://drive.google.com/file/d/xyz/view", item_id="xyz", kind_hint="file"),
+            dest_root=str(tmp_path),
+            total_files=1,
+            total_bytes=len(payload),
+            verify_md5=True,
+        )
+        task = FileTask(
+            file_id="xyz",
+            name="photo.nef",
+            mime_type="application/octet-stream",
+            size=len(payload),
+            local_dir=tmp_path,
+            local_path=out_file,
+            md5_checksum=expected_md5,
+        )
+
+        def on_chunk(nbytes: int, counted_for_speed: bool = True) -> None:
+            job.downloaded_bytes = max(0, job.downloaded_bytes + nbytes)
+
+        ok, err = mgr._download_one(job, task, "", on_chunk, stream_count=1)
+        assert ok is True, f"Resume download failed: {err}"
+        assert state["resumed_from"] == half
+        assert out_file.read_bytes() == payload
+        assert job.downloaded_bytes == len(payload)
+    finally:
+        server.shutdown()
+        server.server_close()

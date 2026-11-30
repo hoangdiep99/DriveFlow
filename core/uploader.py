@@ -7,6 +7,7 @@ import mimetypes
 import os
 import queue
 import random
+import re
 import threading
 import time
 import uuid
@@ -314,6 +315,55 @@ class UploadFileTask:
     relative_path: str
     session_uri: Optional[str] = None
     uploaded_offset: int = 0
+    completed: bool = False
+
+
+class _UploadStoppedError(Exception):
+    """Internal signal to abort an in-flight streaming PUT immediately on pause/cancel."""
+
+
+class _ChunkUploadStream:
+    """Streams a byte range in 256 KiB pieces with live progress, rate limit, and instant stop."""
+
+    def __init__(
+        self,
+        file_obj: Any,
+        start_offset: int,
+        length: int,
+        slice_size: int,
+        limiter: BandwidthLimiter,
+        is_stopped: Callable[[], bool],
+        on_progress: Callable[[int], None],
+    ) -> None:
+        self._file = file_obj
+        self._start = start_offset
+        self._length = length
+        self._slice_size = max(65536, slice_size)
+        self._limiter = limiter
+        self._is_stopped = is_stopped
+        self._on_progress = on_progress
+        self.bytes_reported = 0
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self):
+        self._file.seek(self._start)
+        remaining = self._length
+        while remaining > 0:
+            if self._is_stopped():
+                raise _UploadStoppedError()
+            to_read = min(self._slice_size, remaining)
+            piece = self._file.read(to_read)
+            if not piece:
+                break
+            self._limiter.consume(len(piece), self._is_stopped)
+            if self._is_stopped():
+                raise _UploadStoppedError()
+            remaining -= len(piece)
+            yield piece
+            self.bytes_reported += len(piece)
+            self._on_progress(len(piece))
 
 
 @dataclass
@@ -371,9 +421,62 @@ class UploadJob:
 
 
 class UploadManager:
-    """Multi-threaded Google Drive Resumable Upload manager."""
+    """Multi-threaded Google Drive Resumable Upload manager with adaptive streaming chunks."""
 
-    CHUNK_SIZE = 2 * 1024 * 1024  # 2 MB chunks for resumable upload
+    # All chunk sizes MUST be multiples of 256 KiB per Google Drive Resumable Upload API spec.
+    MIN_CHUNK_SIZE = 8 * 1024 * 1024        # 8 MiB for slower / mobile connections (< 1.5 MB/s)
+    DEFAULT_CHUNK_SIZE = 32 * 1024 * 1024   # 32 MiB default (saturates broadband & uploads ~30MB RAW in 1 PUT)
+    TURBO_CHUNK_SIZE = 64 * 1024 * 1024     # 64 MiB for high-speed fiber (>= 15 MB/s)
+    STREAM_SLICE_SIZE = 256 * 1024          # 256 KiB socket stream slice (low RAM, smooth progress & instant cancel)
+
+    @classmethod
+    def choose_chunk_size(cls, speed_bps: float, remaining_bytes: int) -> int:
+        """Choose an adaptive Google Drive chunk size (multiple of 256 KiB) for current throughput."""
+        if remaining_bytes <= 0:
+            return 0
+        if speed_bps >= 15 * 1024 * 1024:
+            target = cls.TURBO_CHUNK_SIZE
+        elif 0 < speed_bps < 1.5 * 1024 * 1024:
+            target = cls.MIN_CHUNK_SIZE
+        else:
+            target = cls.DEFAULT_CHUNK_SIZE
+        return min(target, remaining_bytes)
+
+    @staticmethod
+    def _parse_range_next_offset(range_header: Optional[str]) -> Optional[int]:
+        """Parse Google Drive 'Range: bytes=0-<last>' header into next byte offset."""
+        if not range_header:
+            return None
+        match = re.search(r"bytes=\d+-(\d+)", range_header)
+        if not match:
+            return None
+        return int(match.group(1)) + 1
+
+    def _query_resume_offset(
+        self, sess: requests.Session, task: UploadFileTask, token: Optional[str] = None
+    ) -> tuple[str, int]:
+        """Query Google Drive for exact committed byte offset on an active resumable session."""
+        if not task.session_uri:
+            return "expired", 0
+        headers = {
+            "Content-Length": "0",
+            "Content-Range": f"bytes */{task.size}",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            resp = sess.put(task.session_uri, headers=headers, data=b"", timeout=30)
+        except Exception:
+            return "unknown", task.uploaded_offset
+
+        if resp.status_code in (200, 201):
+            return "ok", task.size
+        if resp.status_code == 308:
+            next_off = self._parse_range_next_offset(resp.headers.get("Range"))
+            return "resume", (next_off if next_off is not None else 0)
+        if resp.status_code in (401, 404, 410):
+            return "expired", 0
+        return "unknown", task.uploaded_offset
 
     def __init__(
         self,
@@ -721,8 +824,8 @@ class UploadManager:
 
         def on_chunk(nbytes: int, counted_for_speed: bool = True) -> None:
             with progress_lock:
-                job.uploaded_bytes += nbytes
-                if counted_for_speed:
+                job.uploaded_bytes = max(0, job.uploaded_bytes + nbytes)
+                if counted_for_speed and nbytes > 0:
                     speed_window[1] += nbytes
                     session_bytes[0] += nbytes
                 now = time.time()
@@ -745,7 +848,7 @@ class UploadManager:
                     last_emit[0] = now
                     self._emit_jobs()
 
-        pending = [t for t in job.tasks if t.uploaded_offset < t.size or t.size == 0]
+        pending = [t for t in job.tasks if not t.completed]
         with ThreadPoolExecutor(max_workers=job.upload_workers) as pool:
             futures = [
                 pool.submit(
@@ -811,7 +914,11 @@ class UploadManager:
                 if int(existing.get("size") or -1) == task.size:
                     remote_md5 = existing.get("md5Checksum")
                     if not remote_md5 or compute_file_md5(task.local_path) == remote_md5:
-                        on_chunk(task.size, counted_for_speed=False)
+                        delta = task.size - task.uploaded_offset
+                        if delta:
+                            on_chunk(delta, counted_for_speed=False)
+                        task.uploaded_offset = task.size
+                        task.completed = True
                         return "skipped", ""
             elif job.conflict_mode == "overwrite":
                 overwrite_id = existing["id"]
@@ -819,13 +926,40 @@ class UploadManager:
         sess = self._get_http_session()
         mime_type = mimetypes.guess_type(str(task.local_path))[0] or "application/octet-stream"
 
-        for attempt in range(4):
+        def reconcile_offset(new_offset: int) -> None:
+            clamped = max(0, min(task.size, new_offset))
+            delta = clamped - task.uploaded_offset
+            if delta:
+                on_chunk(delta, counted_for_speed=False)
+            task.uploaded_offset = clamped
+
+        consecutive_errors = 0
+        needs_offset_sync = bool(task.session_uri)
+
+        while consecutive_errors < 5:
             if self._is_stopped(job):
                 return "stopped", ""
             try:
                 token = self.auth.get_access_token()
                 if not token:
                     raise RuntimeError("Mất kết nối OAuth token.")
+
+                # Sync exact committed offset with Google when resuming or after a network hiccup
+                if task.session_uri and needs_offset_sync and task.size > 0:
+                    state, next_off = self._query_resume_offset(sess, task, token=token)
+                    if state == "ok":
+                        reconcile_offset(task.size)
+                        task.completed = True
+                        return "ok", ""
+                    if state == "resume":
+                        reconcile_offset(next_off)
+                        needs_offset_sync = False
+                    elif state == "expired":
+                        reconcile_offset(0)
+                        task.session_uri = None
+                        needs_offset_sync = False
+                    else:
+                        raise RuntimeError("Không thể đồng bộ vị trí upload với Google Drive")
 
                 if not task.session_uri:
                     headers = {
@@ -861,6 +995,8 @@ class UploadManager:
                         raise RuntimeError("HTTP 401 (đang làm mới token)")
                     init_resp.raise_for_status()
                     task.session_uri = init_resp.headers["Location"]
+                    reconcile_offset(0)
+                    needs_offset_sync = False
 
                 # Handle 0-byte file
                 if task.size == 0:
@@ -875,49 +1011,104 @@ class UploadManager:
                         self.auth.force_refresh_token()
                         raise RuntimeError("HTTP 401 (đang làm mới token)")
                     put_resp.raise_for_status()
+                    task.completed = True
                     return "ok", ""
 
                 with open(task.local_path, "rb") as f:
-                    f.seek(task.uploaded_offset)
                     while task.uploaded_offset < task.size:
                         if self._is_stopped(job):
                             return "stopped", ""
-                        chunk = f.read(self.CHUNK_SIZE)
-                        if not chunk:
+                        remaining = task.size - task.uploaded_offset
+                        chunk_len = self.choose_chunk_size(job.speed_bps, remaining)
+                        if chunk_len <= 0:
                             break
-                        self.limiter.consume(len(chunk), lambda: self._is_stopped(job))
-                        end_byte = task.uploaded_offset + len(chunk) - 1
-                        put_headers = {
-                            "Content-Length": str(len(chunk)),
-                            "Content-Range": f"bytes {task.uploaded_offset}-{end_byte}/{task.size}",
-                        }
-                        put_resp = sess.put(
-                            task.session_uri, headers=put_headers, data=chunk, timeout=60
+                        slice_size = (
+                            65536
+                            if (0 < self.limiter.rate < 2 * 1024 * 1024)
+                            else self.STREAM_SLICE_SIZE
                         )
+                        start_offset = task.uploaded_offset
+                        end_byte = start_offset + chunk_len - 1
+                        stream = _ChunkUploadStream(
+                            file_obj=f,
+                            start_offset=start_offset,
+                            length=chunk_len,
+                            slice_size=slice_size,
+                            limiter=self.limiter,
+                            is_stopped=lambda: self._is_stopped(job),
+                            on_progress=on_chunk,
+                        )
+                        put_headers = {
+                            "Content-Length": str(chunk_len),
+                            "Content-Range": f"bytes {start_offset}-{end_byte}/{task.size}",
+                        }
+                        try:
+                            put_resp = sess.put(
+                                task.session_uri,
+                                headers=put_headers,
+                                data=stream,
+                                timeout=(30, 120),
+                            )
+                        except _UploadStoppedError:
+                            if stream.bytes_reported:
+                                on_chunk(-stream.bytes_reported, counted_for_speed=False)
+                            return "stopped", ""
+                        except Exception:
+                            if stream.bytes_reported:
+                                on_chunk(-stream.bytes_reported, counted_for_speed=False)
+                            needs_offset_sync = True
+                            raise
+
                         if put_resp.status_code in (200, 201):
-                            task.uploaded_offset += len(chunk)
-                            on_chunk(len(chunk))
+                            delta = (task.size - start_offset) - stream.bytes_reported
+                            if delta:
+                                on_chunk(delta, counted_for_speed=False)
+                            task.uploaded_offset = task.size
+                            task.completed = True
+                            consecutive_errors = 0
                             return "ok", ""
+
                         if put_resp.status_code == 308:
-                            task.uploaded_offset += len(chunk)
-                            on_chunk(len(chunk))
+                            parsed_next = self._parse_range_next_offset(put_resp.headers.get("Range"))
+                            confirmed_offset = (
+                                parsed_next
+                                if parsed_next is not None
+                                else (start_offset + chunk_len)
+                            )
+                            delta = (confirmed_offset - start_offset) - stream.bytes_reported
+                            if delta:
+                                on_chunk(delta, counted_for_speed=False)
+                            if confirmed_offset > task.uploaded_offset:
+                                consecutive_errors = 0
+                            task.uploaded_offset = confirmed_offset
                             continue
-                        if put_resp.status_code in (401, 404, 410):
+
+                        # Non-success status: roll back unconfirmed streamed bytes before handling
+                        if stream.bytes_reported:
+                            on_chunk(-stream.bytes_reported, counted_for_speed=False)
+
+                        if put_resp.status_code == 401:
+                            self.auth.force_refresh_token()
+                            needs_offset_sync = True
+                            raise RuntimeError("HTTP 401 (đang làm mới token và tiếp tục)")
+                        if put_resp.status_code in (404, 410):
+                            reconcile_offset(0)
                             task.session_uri = None
-                            task.uploaded_offset = 0
-                            if put_resp.status_code == 401:
-                                self.auth.force_refresh_token()
+                            needs_offset_sync = False
                             raise RuntimeError(f"HTTP {put_resp.status_code} (khởi tạo lại phiên upload)")
                         if put_resp.status_code in (429, 500, 502, 503, 504):
+                            needs_offset_sync = True
                             raise RuntimeError(f"HTTP {put_resp.status_code}")
                         put_resp.raise_for_status()
 
+                task.completed = True
                 return "ok", ""
             except Exception as exc:
                 if self._is_stopped(job):
                     return "stopped", ""
-                if attempt < 3:
-                    time.sleep((1.5 ** attempt) + random.uniform(0.1, 0.5))
+                consecutive_errors += 1
+                if consecutive_errors < 5:
+                    time.sleep(min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.5)))
                     continue
                 return "error", f"Lỗi tải lên '{task.name}': {exc}"
 

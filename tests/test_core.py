@@ -151,3 +151,141 @@ def test_upload_prescan_local_stats(tmp_path: Path):
     mgr._prescan_local_stats(job)
     assert job.total_files == 2
     assert job.total_bytes == 2000
+
+
+def test_upload_adaptive_chunk_size_and_range_parser():
+    from core.uploader import UploadManager
+
+    # All targets must be exact multiples of 256 KiB per Google Drive API spec
+    for sz in (
+        UploadManager.MIN_CHUNK_SIZE,
+        UploadManager.DEFAULT_CHUNK_SIZE,
+        UploadManager.TURBO_CHUNK_SIZE,
+    ):
+        assert sz % (256 * 1024) == 0
+
+    assert UploadManager.choose_chunk_size(0.0, 100 * 1024 * 1024) == 32 * 1024 * 1024
+    assert UploadManager.choose_chunk_size(6.6 * 1024 * 1024, 100 * 1024 * 1024) == 32 * 1024 * 1024
+    assert UploadManager.choose_chunk_size(500 * 1024, 100 * 1024 * 1024) == 8 * 1024 * 1024
+    assert UploadManager.choose_chunk_size(20 * 1024 * 1024, 100 * 1024 * 1024) == 64 * 1024 * 1024
+    # Capped at remaining bytes for final chunk / small files
+    assert UploadManager.choose_chunk_size(6.6 * 1024 * 1024, 30 * 1024 * 1024) == 30 * 1024 * 1024
+    assert UploadManager._parse_range_next_offset("bytes=0-33554431") == 33554432
+    assert UploadManager._parse_range_next_offset(None) is None
+
+
+def test_streaming_upload_resumes_and_preserves_exact_bytes(tmp_path: Path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import re
+    import threading
+    from core.uploader import UploadFileTask, UploadJob, UploadManager
+
+    # Create a 1.5 MiB test file with deterministic pseudo-random bytes
+    payload = bytes((i * 31 + 7) % 256 for i in range(1536 * 1024))
+    src_file = tmp_path / "big_sample.bin"
+    src_file.write_bytes(payload)
+
+    received = bytearray()
+    state = {"fail_once": True, "saw_chunked_encoding": False, "offset_queries": 0}
+
+    class MockDriveHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_PUT(self):
+            if "transfer-encoding" in {k.lower() for k in self.headers.keys()}:
+                state["saw_chunked_encoding"] = True
+            cr = self.headers.get("Content-Range", "")
+            cl = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(cl) if cl > 0 else b""
+
+            if cr.startswith("bytes */"):
+                state["offset_queries"] += 1
+                self.send_response(308)
+                if len(received) > 0:
+                    self.send_header("Range", f"bytes=0-{len(received) - 1}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            m = re.match(r"bytes (\d+)-(\d+)/(\d+)", cr)
+            assert m, f"Invalid Content-Range: {cr}"
+            start, end, total = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            assert len(body) == end - start + 1
+
+            # Inject a transient 503 error on the second chunk to test rollback + bytes */total sync
+            if start > 0 and state["fail_once"]:
+                state["fail_once"] = False
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            assert start == len(received), f"Expected offset {len(received)}, got {start}"
+            received.extend(body)
+            if len(received) >= total:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+            else:
+                self.send_response(308)
+                self.send_header("Range", f"bytes=0-{len(received) - 1}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+    server = HTTPServer(("127.0.0.1", 0), MockDriveHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        class DummyAuth:
+            def get_access_token(self):
+                return "fake-token"
+
+            def force_refresh_token(self):
+                return "fake-token"
+
+        mgr = UploadManager(auth=DummyAuth(), on_event=lambda *_: None)
+        # Use 512 KiB chunks with 256 KiB streaming slices for a fast 3-chunk test
+        monkeypatch.setattr(mgr, "DEFAULT_CHUNK_SIZE", 512 * 1024)
+        monkeypatch.setattr(mgr, "STREAM_SLICE_SIZE", 256 * 1024)
+
+        job = UploadJob(
+            job_id="u1",
+            local_paths=[str(src_file)],
+            target_folder_id="root",
+            target_folder_name="My Drive",
+            total_files=1,
+            total_bytes=len(payload),
+            status="uploading",
+        )
+        task = UploadFileTask(
+            local_path=src_file,
+            name=src_file.name,
+            size=len(payload),
+            drive_parent_id="root",
+            relative_path=src_file.name,
+            session_uri=f"http://127.0.0.1:{port}/upload/session1",
+        )
+
+        progress_calls = []
+
+        def on_chunk(nbytes: int, counted_for_speed: bool = True) -> None:
+            job.uploaded_bytes = max(0, job.uploaded_bytes + nbytes)
+            progress_calls.append((nbytes, counted_for_speed))
+
+        status, err = mgr._upload_one(job, task, {}, on_chunk)
+        assert status == "ok", f"Unexpected status={status}, err={err}"
+        assert bytes(received) == payload
+        assert job.uploaded_bytes == len(payload)
+        assert task.uploaded_offset == len(payload)
+        assert task.completed is True
+        assert state["saw_chunked_encoding"] is False
+        assert state["offset_queries"] >= 1
+        # Verify streaming reported multiple 256 KiB slices per chunk
+        assert sum(1 for n, spd in progress_calls if spd and n == 256 * 1024) >= 6
+    finally:
+        server.shutdown()
+        server.server_close()

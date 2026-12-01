@@ -2419,12 +2419,14 @@ async function loadCleanerCachedIfAny() {
   if (res && res.ok && res.result) {
     cleanerResult = res.result;
     const s = cleanerResult.summary || {};
-    $("cleanerScanBtn").textContent = "🔍 Quét lại dung lượng";
+    $("cleanerScanBtn").textContent = res.has_delta ? "⚡ Cập nhật nhanh" : "🔍 Quét lại dung lượng";
+    $("cleanerFullScanBtn")?.classList.remove("hidden");
     $("cleanerStatusText").textContent = `📦 Đã nạp bản quét lưu tạm (${cleanerResult.scanned_at || ""}) — ${(s.total_files || 0).toLocaleString("vi-VN")} file · ${(s.duplicate_groups_count || 0).toLocaleString("vi-VN")} nhóm trùng (${formatBytes(s.reclaimable_bytes || 0)} có thể giải phóng).`;
     renderCleanerResult();
   } else if (res && res.ok && res.scanning) {
     $("cleanerScanBtn").disabled = true;
     $("cleanerScanBtn").textContent = "Đang quét...";
+    $("cleanerFullScanBtn")?.classList.add("hidden");
     $("cleanerCancelBtn").classList.remove("hidden");
     $("cleanerStatusText").textContent = "⏳ Đang tự động quét cấu trúc Google Drive để tạo chỉ mục ban đầu...";
   }
@@ -2607,9 +2609,13 @@ function handleCleanerEvent(ev) {
   if (!ev) return;
   if (ev.stage === "scanning") {
     $("cleanerScanBtn").disabled = true;
-    $("cleanerScanBtn").textContent = "Đang quét...";
+    $("cleanerScanBtn").textContent = ev.mode === "delta" ? "Đang đồng bộ..." : "Đang quét...";
+    $("cleanerFullScanBtn")?.classList.add("hidden");
     $("cleanerCancelBtn").classList.remove("hidden");
-    $("cleanerStatusText").textContent = `⏳ Đang quét cấu trúc Google Drive... (${(ev.scanned || 0).toLocaleString("vi-VN")} mục)`;
+    $("cleanerStatusText").textContent =
+      ev.mode === "delta"
+        ? `⚡ Đang đồng bộ thay đổi mới trên Google Drive... (${(ev.scanned || 0).toLocaleString("vi-VN")} mục)`
+        : `⏳ Đang quét đa luồng cấu trúc Google Drive... (${(ev.scanned || 0).toLocaleString("vi-VN")} mục)`;
     if (expSearchMode && $("expSearchInput")?.value.trim()) {
       showExpSearchBanner(`
         <span>⏳ Đang quét toàn bộ Google Drive làm chỉ mục tìm kiếm... (${(ev.scanned || 0).toLocaleString("vi-VN")} mục)</span>
@@ -2621,12 +2627,14 @@ function handleCleanerEvent(ev) {
     }
   } else if (ev.stage === "done") {
     $("cleanerScanBtn").disabled = false;
-    $("cleanerScanBtn").textContent = "🔍 Quét lại dung lượng";
+    $("cleanerScanBtn").textContent = "⚡ Cập nhật nhanh";
+    $("cleanerFullScanBtn")?.classList.remove("hidden");
     $("cleanerCancelBtn").classList.add("hidden");
     cleanerResult = ev.result;
     cleanerSelectedIds.clear();
     const s = cleanerResult?.summary || {};
-    $("cleanerStatusText").textContent = `✓ Quét xong ${(s.total_files || 0).toLocaleString("vi-VN")} file — tìm thấy ${s.duplicate_groups_count || 0} nhóm trùng (${formatBytes(s.reclaimable_bytes || 0)} có thể giải phóng).`;
+    const modeLabel = ev.mode === "delta" || cleanerResult?.scan_mode === "delta" ? "Đồng bộ nhanh xong" : "Quét xong";
+    $("cleanerStatusText").textContent = `✓ ${modeLabel} ${(s.total_files || 0).toLocaleString("vi-VN")} file — tìm thấy ${s.duplicate_groups_count || 0} nhóm trùng (${formatBytes(s.reclaimable_bytes || 0)} có thể giải phóng).`;
     renderCleanerResult();
     const curQuery = $("expSearchInput")?.value.trim();
     if (curQuery && !$("tabExplorer").classList.contains("hidden")) {
@@ -2644,12 +2652,14 @@ function handleCleanerEvent(ev) {
       : `✓ Đã chuyển ${ev.trashed_count || 0} mục vào Thùng rác Drive (giải phóng ${formatBytes(ev.trashed_bytes || 0)}).`;
   } else if (ev.stage === "cancelled") {
     $("cleanerScanBtn").disabled = false;
-    $("cleanerScanBtn").textContent = "🔍 Quét dung lượng Drive";
+    $("cleanerScanBtn").textContent = cleanerResult ? "⚡ Cập nhật nhanh" : "🔍 Quét dung lượng Drive";
+    $("cleanerFullScanBtn")?.classList.toggle("hidden", !cleanerResult);
     $("cleanerCancelBtn").classList.add("hidden");
     $("cleanerStatusText").textContent = "Đã dừng quét dung lượng.";
   } else if (ev.stage === "error") {
     $("cleanerScanBtn").disabled = false;
-    $("cleanerScanBtn").textContent = "🔍 Quét dung lượng Drive";
+    $("cleanerScanBtn").textContent = cleanerResult ? "⚡ Cập nhật nhanh" : "🔍 Quét dung lượng Drive";
+    $("cleanerFullScanBtn")?.classList.toggle("hidden", !cleanerResult);
     $("cleanerCancelBtn").classList.add("hidden");
     $("cleanerStatusText").textContent = `⚠️ Lỗi quét dung lượng: ${ev.error || "Không xác định"}`;
   }
@@ -2681,7 +2691,12 @@ $("cleanerList").addEventListener("change", (e) => {
 });
 
 $("cleanerScanBtn").addEventListener("click", async () => {
-  const res = await window.pywebview.api.cleaner_start_scan();
+  const res = await window.pywebview.api.cleaner_start_scan(false);
+  if (res && !res.ok && res.error) alert(res.error);
+});
+
+$("cleanerFullScanBtn")?.addEventListener("click", async () => {
+  const res = await window.pywebview.api.cleaner_start_scan(true);
   if (res && !res.ok && res.error) alert(res.error);
 });
 

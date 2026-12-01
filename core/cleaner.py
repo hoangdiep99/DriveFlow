@@ -9,8 +9,9 @@ import random
 import threading
 import time
 import unicodedata
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -261,6 +262,29 @@ def analyze_drive_items(
     }
 
 
+_SCAN_FILE_FIELDS = "nextPageToken, files(id, name, mimeType, size, md5Checksum, parents, modifiedTime)"
+
+
+def _parse_rfc3339(ts: str) -> Optional[datetime]:
+    """Parse an RFC3339 timestamp from Drive API into UTC datetime."""
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _fmt_rfc3339(dt: datetime) -> str:
+    """Format a UTC datetime as RFC3339 for Drive API query filtering."""
+    utc_dt = dt.astimezone(timezone.utc)
+    ms = utc_dt.microsecond // 1000
+    return f"{utc_dt:%Y-%m-%dT%H:%M:%S}.{ms:03d}Z"
+
+
 class DriveCleaner:
     """Scans Google Drive storage, detects exact MD5 duplicates, and safely trashes unwanted files."""
 
@@ -279,7 +303,12 @@ class DriveCleaner:
         self._raw_items: list[dict[str, Any]] = []
         self._quota_info: dict[str, Any] = {}
         self._root_id: Optional[str] = None
+        self._change_token: str = ""
         self._last_result: Optional[dict[str, Any]] = None
+        self._search_dirty: bool = True
+        self._search_index: list[tuple[str, str, str, str, bool, int, str, str, str, str, str]] = []
+        self._search_folders: dict[str, dict[str, Any]] = {}
+        self._search_trail_cache: dict[str, tuple[str, list[dict[str, str]]]] = {}
         cfg_dir = getattr(auth, "config_dir", None) or get_config_dir()
         self._cache_path = Path(cache_path) if cache_path is not None else (cfg_dir / "cleaner_cache.json.gz")
         self._cache_loaded = False
@@ -290,6 +319,7 @@ class DriveCleaner:
         quota_info: dict[str, Any],
         root_id: Optional[str],
         result: Optional[dict[str, Any]],
+        change_token: str = "",
     ) -> None:
         if not result:
             return
@@ -297,8 +327,9 @@ class DriveCleaner:
             self._cache_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self._cache_path.with_name(f"{self._cache_path.name}.tmp")
             payload = {
-                "version": 1,
+                "version": 2,
                 "root_id": root_id,
+                "change_token": change_token,
                 "quota_info": quota_info,
                 "raw_items": raw_items,
                 "result": result,
@@ -332,7 +363,9 @@ class DriveCleaner:
                 self._raw_items = list(data.get("raw_items") or [])
                 self._quota_info = dict(data.get("quota_info") or {})
                 self._root_id = data.get("root_id")
+                self._change_token = str(data.get("change_token") or "")
                 self._last_result = result
+                self._search_dirty = True
         except Exception:
             pass
 
@@ -341,7 +374,12 @@ class DriveCleaner:
             self._raw_items = []
             self._quota_info = {}
             self._root_id = None
+            self._change_token = ""
             self._last_result = None
+            self._search_dirty = True
+            self._search_index = []
+            self._search_folders = {}
+            self._search_trail_cache = {}
             self._cache_loaded = True
             cache_file = self._cache_path
         try:
@@ -416,58 +454,357 @@ class DriveCleaner:
     def cancel_scan(self) -> None:
         self._cancel_event.set()
 
-    def start_scan(self) -> dict[str, Any]:
+    def has_delta_token(self) -> bool:
+        self._ensure_cache_loaded()
+        with self._lock:
+            return bool(self._change_token and self._raw_items)
+
+    def _fetch_change_start_token(self) -> str:
+        try:
+            resp = self._api_request(
+                "GET",
+                "changes/startPageToken",
+                params={"supportsAllDrives": "true"},
+            )
+            return str(resp.get("startPageToken") or "")
+        except Exception:
+            return ""
+
+    def _scan_all_items_parallel(self) -> Optional[list[dict[str, Any]]]:
+        """Fast parallel scan using adaptive modifiedTime sharding; falls back gracefully."""
+        base_q = "trashed = false and 'me' in owners"
+        first_resp = self._api_request(
+            "GET",
+            "files",
+            params={
+                "q": base_q,
+                "fields": _SCAN_FILE_FIELDS,
+                "pageSize": 1000,
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            },
+        )
+        first_batch = first_resp.get("files") or []
+        first_next = first_resp.get("nextPageToken")
+        if not first_next:
+            self.on_event("cleaner_state", {"stage": "scanning", "mode": "full", "scanned": len(first_batch)})
+            return first_batch
+
+        # >1000 items: probe min/max modifiedTime to shard across 8 parallel workers
+        t_min: Optional[datetime] = None
+        t_max: Optional[datetime] = None
+        try:
+            old_r = self._api_request(
+                "GET",
+                "files",
+                params={
+                    "q": base_q,
+                    "fields": "files(id, modifiedTime)",
+                    "orderBy": "modifiedTime asc",
+                    "pageSize": 1,
+                    "supportsAllDrives": "true",
+                    "includeItemsFromAllDrives": "true",
+                },
+            )
+            new_r = self._api_request(
+                "GET",
+                "files",
+                params={
+                    "q": base_q,
+                    "fields": "files(id, modifiedTime)",
+                    "orderBy": "modifiedTime desc",
+                    "pageSize": 1,
+                    "supportsAllDrives": "true",
+                    "includeItemsFromAllDrives": "true",
+                },
+            )
+            old_f = old_r.get("files") or []
+            new_f = new_r.get("files") or []
+            t_min = _parse_rfc3339((old_f[0] if old_f else {}).get("modifiedTime") or "")
+            t_max = _parse_rfc3339((new_f[0] if new_f else {}).get("modifiedTime") or "")
+        except Exception:
+            t_min = None
+            t_max = None
+
+        items_by_id: dict[str, dict[str, Any]] = {}
+        merge_lock = threading.Lock()
+
+        def _merge_batch(batch: list[dict[str, Any]]) -> int:
+            with merge_lock:
+                for it in batch:
+                    fid = it.get("id")
+                    if fid:
+                        items_by_id[fid] = it
+                return len(items_by_id)
+
+        if not t_min or not t_max or (t_max - t_min).total_seconds() < 120:
+            # Sequential fallback when all files share nearly identical timestamps
+            total_now = _merge_batch(first_batch)
+            self.on_event("cleaner_state", {"stage": "scanning", "mode": "full", "scanned": total_now})
+            page_token: Optional[str] = first_next
+            while page_token:
+                if self._cancel_event.is_set():
+                    return None
+                resp = self._api_request(
+                    "GET",
+                    "files",
+                    params={
+                        "q": base_q,
+                        "fields": _SCAN_FILE_FIELDS,
+                        "pageSize": 1000,
+                        "pageToken": page_token,
+                        "supportsAllDrives": "true",
+                        "includeItemsFromAllDrives": "true",
+                    },
+                )
+                total_now = _merge_batch(resp.get("files") or [])
+                self.on_event("cleaner_state", {"stage": "scanning", "mode": "full", "scanned": total_now})
+                page_token = resp.get("nextPageToken")
+            return list(items_by_id.values())
+
+        # Parallel adaptive time-sharding across 8 workers
+        start_dt = t_min - timedelta(seconds=1)
+        end_bound = t_max + timedelta(seconds=2)
+        num_shards = 12
+        step = (end_bound - start_dt) / num_shards
+        initial_shards: list[tuple[datetime, Optional[datetime]]] = []
+        for idx in range(num_shards):
+            s_i = start_dt + step * idx
+            e_i: Optional[datetime] = None if idx == num_shards - 1 else (start_dt + step * (idx + 1))
+            initial_shards.append((s_i, e_i))
+
+        task_q: deque[tuple[datetime, Optional[datetime]]] = deque(initial_shards)
+        active_cnt = 0
+        cond = threading.Condition()
+        errors: list[Exception] = []
+        last_emit = [0.0]
+
+        def _maybe_emit(count_val: int, force: bool = False) -> None:
+            now = time.monotonic()
+            if force or (now - last_emit[0] >= 0.35):
+                last_emit[0] = now
+                self.on_event("cleaner_state", {"stage": "scanning", "mode": "full", "scanned": count_val})
+
+        def _pop_task() -> Optional[tuple[datetime, Optional[datetime]]]:
+            nonlocal active_cnt
+            with cond:
+                while not task_q and active_cnt > 0 and not self._cancel_event.is_set() and not errors:
+                    cond.wait(timeout=0.4)
+                if self._cancel_event.is_set() or errors or not task_q:
+                    return None
+                active_cnt += 1
+                return task_q.popleft()
+
+        def _finish_task(spawn: list[tuple[datetime, Optional[datetime]]]) -> None:
+            nonlocal active_cnt
+            with cond:
+                for t in spawn:
+                    task_q.append(t)
+                active_cnt -= 1
+                cond.notify_all()
+
+        def _shard_worker() -> None:
+            while True:
+                task = _pop_task()
+                if task is None:
+                    return
+                s_dt, e_dt = task
+                spawn: list[tuple[datetime, Optional[datetime]]] = []
+                try:
+                    q_parts = [base_q, f"modifiedTime >= '{_fmt_rfc3339(s_dt)}'"]
+                    if e_dt is not None:
+                        q_parts.append(f"modifiedTime < '{_fmt_rfc3339(e_dt)}'")
+                    shard_q = " and ".join(q_parts)
+
+                    resp = self._api_request(
+                        "GET",
+                        "files",
+                        params={
+                            "q": shard_q,
+                            "fields": _SCAN_FILE_FIELDS,
+                            "orderBy": "modifiedTime asc",
+                            "pageSize": 1000,
+                            "supportsAllDrives": "true",
+                            "includeItemsFromAllDrives": "true",
+                        },
+                    )
+                    batch = resp.get("files") or []
+                    nxt = resp.get("nextPageToken")
+                    total_now = _merge_batch(batch)
+                    _maybe_emit(total_now)
+
+                    if nxt and batch:
+                        last_dt = _parse_rfc3339(batch[-1].get("modifiedTime") or "")
+                        eff_end = e_dt if e_dt is not None else max(end_bound, (last_dt or end_bound) + timedelta(seconds=2))
+                        if last_dt is not None and last_dt > s_dt and (eff_end - last_dt).total_seconds() >= 120:
+                            mid = last_dt + (eff_end - last_dt) / 2
+                            spawn.append((last_dt, mid))
+                            spawn.append((mid, e_dt))
+                            nxt = None
+
+                    while nxt:
+                        if self._cancel_event.is_set():
+                            break
+                        resp = self._api_request(
+                            "GET",
+                            "files",
+                            params={
+                                "q": shard_q,
+                                "fields": _SCAN_FILE_FIELDS,
+                                "orderBy": "modifiedTime asc",
+                                "pageSize": 1000,
+                                "pageToken": nxt,
+                                "supportsAllDrives": "true",
+                                "includeItemsFromAllDrives": "true",
+                            },
+                        )
+                        total_now = _merge_batch(resp.get("files") or [])
+                        _maybe_emit(total_now)
+                        nxt = resp.get("nextPageToken")
+                except Exception as exc:
+                    with cond:
+                        errors.append(exc)
+                        cond.notify_all()
+                finally:
+                    _finish_task(spawn)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(_shard_worker) for _ in range(8)]
+            for fut in futs:
+                fut.result()
+
+        if self._cancel_event.is_set():
+            return None
+        if errors:
+            raise errors[0]
+
+        _maybe_emit(len(items_by_id), force=True)
+        return list(items_by_id.values())
+
+    def _sync_changes_delta(
+        self,
+        existing_items: list[dict[str, Any]],
+        change_token: str,
+    ) -> Optional[tuple[list[dict[str, Any]], str, int]]:
+        """Apply incremental Drive changes since change_token. Returns None if fallback to full scan is needed."""
+        items_by_id: dict[str, dict[str, Any]] = {}
+        for it in existing_items:
+            fid = it.get("id")
+            if fid and not it.get("trashed"):
+                items_by_id[fid] = it
+
+        token = change_token
+        new_start_token = change_token
+        changes_applied = 0
+        self.on_event(
+            "cleaner_state",
+            {"stage": "scanning", "mode": "delta", "scanned": len(items_by_id), "changes_count": 0},
+        )
+
+        while token:
+            if self._cancel_event.is_set():
+                return None
+            resp = self._api_request(
+                "GET",
+                "changes",
+                params={
+                    "pageToken": token,
+                    "pageSize": 1000,
+                    "supportsAllDrives": "true",
+                    "includeItemsFromAllDrives": "true",
+                    "fields": "nextPageToken, newStartPageToken, changes(fileId, removed, file(id, name, mimeType, size, md5Checksum, parents, modifiedTime, trashed, ownedByMe))",
+                },
+            )
+            for chg in resp.get("changes") or []:
+                fid = chg.get("fileId")
+                if not fid:
+                    continue
+                f = chg.get("file")
+                if chg.get("removed") or not f or f.get("trashed") or not f.get("ownedByMe", True):
+                    items_by_id.pop(fid, None)
+                else:
+                    items_by_id[fid] = {
+                        "id": f["id"],
+                        "name": f.get("name") or f["id"],
+                        "mimeType": f.get("mimeType") or "",
+                        "size": f.get("size") or "0",
+                        "md5Checksum": f.get("md5Checksum") or "",
+                        "parents": list(f.get("parents") or []),
+                        "modifiedTime": f.get("modifiedTime") or "",
+                    }
+                changes_applied += 1
+
+            self.on_event(
+                "cleaner_state",
+                {"stage": "scanning", "mode": "delta", "scanned": len(items_by_id), "changes_count": changes_applied},
+            )
+            nxt = resp.get("nextPageToken")
+            if resp.get("newStartPageToken"):
+                new_start_token = str(resp["newStartPageToken"])
+            if not nxt:
+                break
+            token = nxt
+
+        return list(items_by_id.values()), new_start_token, changes_applied
+
+    def start_scan(self, force_full: bool = False) -> dict[str, Any]:
         if not self.auth.get_access_token():
             return {"ok": False, "error": "Chưa kết nối tài khoản Google Drive."}
+        self._ensure_cache_loaded()
         with self._lock:
             if self._scanning:
                 return {"ok": False, "error": "Đang quét dung lượng, vui lòng chờ..."}
             self._scanning = True
             self._cancel_event.clear()
+            snap_items = list(self._raw_items)
+            snap_token = self._change_token
+            snap_root = self._root_id
 
         def _worker() -> None:
             try:
-                self.on_event("cleaner_state", {"stage": "scanning", "scanned": 0})
+                self.on_event("cleaner_state", {"stage": "scanning", "mode": "full", "scanned": 0})
                 about = self._api_request("GET", "about", params={"fields": "storageQuota"})
                 quota = about.get("storageQuota") or {}
-                root_meta = self._api_request("GET", "files/root", params={"fields": "id"})
-                root_id = root_meta.get("id")
+                root_id = snap_root
+                if not root_id:
+                    root_meta = self._api_request("GET", "files/root", params={"fields": "id"})
+                    root_id = root_meta.get("id")
 
-                items: list[dict[str, Any]] = []
-                page_token: Optional[str] = None
-                while True:
-                    if self._cancel_event.is_set():
+                items: Optional[list[dict[str, Any]]] = None
+                new_token = snap_token
+                used_delta = False
+
+                if not force_full and snap_token and snap_items:
+                    try:
+                        delta_res = self._sync_changes_delta(snap_items, snap_token)
+                        if self._cancel_event.is_set():
+                            self.on_event("cleaner_state", {"stage": "cancelled"})
+                            return
+                        if delta_res is not None:
+                            items, new_token, _ = delta_res
+                            used_delta = True
+                    except Exception:
+                        items = None
+
+                if items is None:
+                    new_token = self._fetch_change_start_token()
+                    items = self._scan_all_items_parallel()
+                    if items is None or self._cancel_event.is_set():
                         self.on_event("cleaner_state", {"stage": "cancelled"})
                         return
-                    params: dict[str, Any] = {
-                        "q": "trashed = false and 'me' in owners",
-                        "fields": "nextPageToken, files(id, name, mimeType, size, quotaBytesUsed, md5Checksum, parents, modifiedTime, thumbnailLink, webViewLink)",
-                        "pageSize": 1000,
-                        "supportsAllDrives": "true",
-                        "includeItemsFromAllDrives": "true",
-                    }
-                    if page_token:
-                        params["pageToken"] = page_token
-                    resp = self._api_request("GET", "files", params=params)
-                    batch = resp.get("files") or []
-                    items.extend(batch)
-                    self.on_event(
-                        "cleaner_state",
-                        {"stage": "scanning", "scanned": len(items)},
-                    )
-                    page_token = resp.get("nextPageToken")
-                    if not page_token:
-                        break
 
                 result = analyze_drive_items(items, quota_info=quota, root_id=root_id)
+                result["scan_mode"] = "delta" if used_delta else "full"
                 with self._lock:
                     self._raw_items = items
                     self._quota_info = quota
                     self._root_id = root_id
+                    self._change_token = new_token
                     self._last_result = result
+                    self._search_dirty = True
                     self._cache_loaded = True
-                self._save_cache(items, quota, root_id, result)
-                self.on_event("cleaner_state", {"stage": "done", "result": result})
+                self._save_cache(items, quota, root_id, result, change_token=new_token)
+                self.on_event("cleaner_state", {"stage": "done", "result": result, "mode": result["scan_mode"]})
             except Exception as exc:
                 self.on_event("cleaner_state", {"stage": "error", "error": str(exc)})
             finally:
@@ -524,6 +861,7 @@ class DriveCleaner:
             with self._lock:
                 if trashed_ids and self._raw_items:
                     self._raw_items = [it for it in self._raw_items if it.get("id") not in trashed_ids]
+                    self._search_dirty = True
                     if self._quota_info:
                         old_trash = int(self._quota_info.get("usageInDriveTrash") or 0)
                         old_drive = int(self._quota_info.get("usageInDrive") or 0)
@@ -536,9 +874,10 @@ class DriveCleaner:
                 snap_items = list(self._raw_items)
                 snap_quota = dict(self._quota_info)
                 snap_root = self._root_id
+                snap_token = self._change_token
 
             if trashed_ids and updated_res:
-                self._save_cache(snap_items, snap_quota, snap_root, updated_res)
+                self._save_cache(snap_items, snap_quota, snap_root, updated_res, change_token=snap_token)
 
             self.on_event(
                 "cleaner_state",
@@ -572,22 +911,81 @@ class DriveCleaner:
                 snap_items = list(self._raw_items)
                 snap_quota = dict(self._quota_info)
                 snap_root = self._root_id
+                snap_token = self._change_token
 
             if updated_res:
-                self._save_cache(snap_items, snap_quota, snap_root, updated_res)
+                self._save_cache(snap_items, snap_quota, snap_root, updated_res, change_token=snap_token)
             return {"ok": True, "result": updated_res}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def search_cached_items(self, query: str, limit: int = 300) -> dict[str, Any]:
-        """Instant offline search across cached Google Drive scan metadata."""
-        self._ensure_cache_loaded()
+    def _ensure_search_index(self) -> tuple[
+        list[tuple[str, str, str, str, bool, int, str, str, str, str, str]],
+        dict[str, dict[str, Any]],
+        dict[str, tuple[str, list[dict[str, str]]]],
+        Optional[str],
+        str,
+    ]:
         with self._lock:
+            if not self._search_dirty and self._raw_items:
+                return (
+                    self._search_index,
+                    self._search_folders,
+                    self._search_trail_cache,
+                    self._root_id,
+                    (self._last_result or {}).get("scanned_at") or "",
+                )
             raw_items = list(self._raw_items)
             root_id = self._root_id
             scanned_at = (self._last_result or {}).get("scanned_at") or ""
 
-        if not raw_items:
+            folders: dict[str, dict[str, Any]] = {}
+            index: list[tuple[str, str, str, str, bool, int, str, str, str, str, str]] = []
+            for it in raw_items:
+                if it.get("trashed"):
+                    continue
+                fid = it.get("id")
+                if not fid:
+                    continue
+                name = it.get("name") or fid
+                mime = it.get("mimeType") or ""
+                is_folder = mime == FOLDER_MIME
+                if is_folder:
+                    folders[fid] = it
+                parents = it.get("parents") or []
+                parent_id = parents[0] if parents else ""
+                if parent_id == root_id:
+                    parent_id = "root"
+                size = int(it.get("size") or it.get("quotaBytesUsed") or 0)
+                mod_str = (it.get("modifiedTime") or "")[:16].replace("T", " ")
+                thumb = it.get("thumbnailLink") or ""
+                web_link = it.get("webViewLink") or f"https://drive.google.com/open?id={fid}"
+                index.append((
+                    fid,
+                    name,
+                    name.lower(),
+                    _fold_search_text(name),
+                    is_folder,
+                    size,
+                    mod_str,
+                    mime,
+                    parent_id or "root",
+                    thumb,
+                    web_link,
+                ))
+
+            self._search_index = index
+            self._search_folders = folders
+            self._search_trail_cache = {}
+            self._search_dirty = False
+            return index, folders, self._search_trail_cache, root_id, scanned_at
+
+    def search_cached_items(self, query: str, limit: int = 300) -> dict[str, Any]:
+        """Instant offline search across pre-indexed Google Drive scan metadata."""
+        self._ensure_cache_loaded()
+        index, folders, trail_cache, root_id, scanned_at = self._ensure_search_index()
+
+        if not index:
             return {
                 "has_cache": False,
                 "scanned_at": "",
@@ -596,22 +994,12 @@ class DriveCleaner:
                 "items": [],
             }
 
-        folders: dict[str, dict[str, Any]] = {}
-        active_items: list[dict[str, Any]] = []
-        for it in raw_items:
-            if it.get("trashed") or not it.get("id"):
-                continue
-            active_items.append(it)
-            if (it.get("mimeType") or "") == FOLDER_MIME:
-                folders[it["id"]] = it
-
-        trail_cache: dict[str, tuple[str, list[dict[str, str]]]] = {}
-
         def resolve_location(parent_id: str) -> tuple[str, list[dict[str, str]]]:
             if not parent_id or parent_id == "root" or parent_id == root_id:
                 return "My Drive", [{"id": "root", "name": "My Drive"}]
-            if parent_id in trail_cache:
-                return trail_cache[parent_id]
+            cached = trail_cache.get(parent_id)
+            if cached is not None:
+                return cached
 
             chain: list[dict[str, str]] = []
             seen: set[str] = set()
@@ -646,14 +1034,17 @@ class DriveCleaner:
         tokens_folded = [t for t in q_folded.split() if t]
         tokens_raw = [t for t in q_raw.split() if t]
 
-        matches: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
-        for it in active_items:
-            name = it.get("name") or it["id"]
-            name_low = name.lower()
-            name_folded = _fold_search_text(name)
-
+        scored: list[tuple[int, int, str, int]] = []
+        for idx, row in enumerate(index):
+            name_low = row[2]
+            name_folded = row[3]
             if tokens_folded:
-                if not all(tok in name_folded for tok in tokens_folded):
+                ok = True
+                for tok in tokens_folded:
+                    if tok not in name_folded:
+                        ok = False
+                        break
+                if not ok:
                     continue
                 if name_low == q_raw or name_folded == q_folded:
                     rank = 0
@@ -665,43 +1056,40 @@ class DriveCleaner:
                     rank = 3
             else:
                 rank = 2
+            scored.append((rank, 0 if row[4] else 1, name_low, idx))
 
-            mime = it.get("mimeType") or ""
-            is_folder = mime == FOLDER_MIME
-            parents = list(it.get("parents") or [])
-            parent_id = parents[0] if parents else ""
-            if parent_id == root_id:
-                parent_id = "root"
+        scored.sort()
+        total_matches = len(scored)
+        cap = max(1, limit)
+        results: list[dict[str, Any]] = []
+        for _, _, _, idx in scored[:cap]:
+            fid, name, _, _, is_folder, size, mod_str, mime, parent_id, thumb, web_link = index[idx]
             folder_path, breadcrumbs = resolve_location(parent_id)
-
-            entry = {
-                "id": it["id"],
-                "name": name,
-                "mimeType": mime,
-                "is_folder": is_folder,
-                "size": int(it.get("size") or it.get("quotaBytesUsed") or 0),
-                "modifiedTime": (it.get("modifiedTime") or "")[:16].replace("T", " "),
-                "webViewLink": it.get("webViewLink") or f"https://drive.google.com/open?id={it['id']}",
-                "shared": bool(it.get("shared", False)),
-                "thumbnailLink": it.get("thumbnailLink") or "",
-                "hasThumbnail": bool(it.get("thumbnailLink")),
-                "parent_id": parent_id or "root",
-                "folder_path": folder_path,
-                "breadcrumbs": breadcrumbs,
-                "from_cache": True,
-            }
-            matches.append(((rank, 0 if is_folder else 1, name_low), entry))
-
-        matches.sort(key=lambda x: x[0])
-        total_matches = len(matches)
-        capped = [m[1] for m in matches[: max(1, limit)]]
+            results.append(
+                {
+                    "id": fid,
+                    "name": name,
+                    "mimeType": mime,
+                    "is_folder": is_folder,
+                    "size": size,
+                    "modifiedTime": mod_str,
+                    "webViewLink": web_link,
+                    "shared": False,
+                    "thumbnailLink": thumb,
+                    "hasThumbnail": bool(thumb),
+                    "parent_id": parent_id,
+                    "folder_path": folder_path,
+                    "breadcrumbs": breadcrumbs,
+                    "from_cache": True,
+                }
+            )
 
         return {
             "has_cache": True,
             "scanned_at": scanned_at,
-            "total_indexed": len(active_items),
+            "total_indexed": len(index),
             "total_matches": total_matches,
-            "items": capped,
+            "items": results,
         }
 
     def sync_cache_rename(self, file_id: str, new_name: str) -> None:
@@ -717,15 +1105,17 @@ class DriveCleaner:
                     changed = True
                     break
             if changed:
+                self._search_dirty = True
                 self._last_result = analyze_drive_items(
                     self._raw_items, quota_info=self._quota_info, root_id=self._root_id
                 )
             snap_items = list(self._raw_items)
             snap_quota = dict(self._quota_info)
             snap_root = self._root_id
+            snap_token = self._change_token
             snap_res = self._last_result
         if changed and snap_res:
-            self._save_cache(snap_items, snap_quota, snap_root, snap_res)
+            self._save_cache(snap_items, snap_quota, snap_root, snap_res, change_token=snap_token)
 
     def sync_cache_trash(self, file_ids: list[str]) -> None:
         """Keep cached scan in sync when items are trashed in Explorer."""
@@ -741,15 +1131,17 @@ class DriveCleaner:
             self._raw_items = [it for it in self._raw_items if it.get("id") not in ids]
             changed = len(self._raw_items) != before
             if changed:
+                self._search_dirty = True
                 self._last_result = analyze_drive_items(
                     self._raw_items, quota_info=self._quota_info, root_id=self._root_id
                 )
             snap_items = list(self._raw_items)
             snap_quota = dict(self._quota_info)
             snap_root = self._root_id
+            snap_token = self._change_token
             snap_res = self._last_result
         if changed and snap_res:
-            self._save_cache(snap_items, snap_quota, snap_root, snap_res)
+            self._save_cache(snap_items, snap_quota, snap_root, snap_res, change_token=snap_token)
 
     def sync_cache_add_folder(self, folder: dict[str, Any], parent_id: str) -> None:
         """Keep cached scan in sync when a new folder is created in Explorer."""
@@ -771,15 +1163,17 @@ class DriveCleaner:
                     "webViewLink": folder.get("webViewLink") or f"https://drive.google.com/open?id={folder['id']}",
                 }
             )
+            self._search_dirty = True
             self._last_result = analyze_drive_items(
                 self._raw_items, quota_info=self._quota_info, root_id=self._root_id
             )
             snap_items = list(self._raw_items)
             snap_quota = dict(self._quota_info)
             snap_root = self._root_id
+            snap_token = self._change_token
             snap_res = self._last_result
         if snap_res:
-            self._save_cache(snap_items, snap_quota, snap_root, snap_res)
+            self._save_cache(snap_items, snap_quota, snap_root, snap_res, change_token=snap_token)
 
     def sync_cache_move(self, file_ids: list[str], target_folder_id: str) -> None:
         """Keep cached scan in sync when items are moved in Explorer."""
@@ -797,12 +1191,14 @@ class DriveCleaner:
                     it["parents"] = [resolved_parent] if resolved_parent else []
                     changed = True
             if changed:
+                self._search_dirty = True
                 self._last_result = analyze_drive_items(
                     self._raw_items, quota_info=self._quota_info, root_id=self._root_id
                 )
             snap_items = list(self._raw_items)
             snap_quota = dict(self._quota_info)
             snap_root = self._root_id
+            snap_token = self._change_token
             snap_res = self._last_result
         if changed and snap_res:
-            self._save_cache(snap_items, snap_quota, snap_root, snap_res)
+            self._save_cache(snap_items, snap_quota, snap_root, snap_res, change_token=snap_token)

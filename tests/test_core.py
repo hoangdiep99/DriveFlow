@@ -1209,3 +1209,115 @@ def test_cleaner_cached_search_and_sync(tmp_path: Path):
 
     c.sync_cache_trash(["f1"])
     assert c.search_cached_items("dsc cuoi")["total_matches"] == 0
+
+
+def test_cleaner_parallel_sharded_scan_and_delta_sync(tmp_path: Path):
+    import re
+    import threading
+    from datetime import datetime
+    from core.cleaner import DriveCleaner
+    from core.drive_auth import DriveAuthManager
+
+    class FakeAuth(DriveAuthManager):
+        def get_access_token(self):
+            return "fake-token"
+
+    cache_file = tmp_path / "cleaner_delta_cache.json.gz"
+    done_ev = threading.Event()
+    last_done: list[dict] = []
+
+    def on_ev(name: str, payload: dict):
+        if payload.get("stage") == "done":
+            last_done.append(payload)
+            done_ev.set()
+
+    c = DriveCleaner(auth=FakeAuth(), on_event=on_ev, cache_path=cache_file)
+
+    all_items = [
+        {"id": "f1", "name": "Old_1.jpg", "mimeType": "image/jpeg", "size": "1000", "parents": ["root_id"], "modifiedTime": "2024-01-10T00:00:00.000Z"},
+        {"id": "f2", "name": "Mid_2.jpg", "mimeType": "image/jpeg", "size": "2000", "parents": ["root_id"], "modifiedTime": "2025-06-15T12:00:00.000Z"},
+        {"id": "f3", "name": "New_3.jpg", "mimeType": "image/jpeg", "size": "3000", "parents": ["root_id"], "modifiedTime": "2026-11-30T09:00:00.000Z"},
+    ]
+    shard_queries = 0
+
+    def fake_api_full(method, path, params=None, json_body=None):
+        nonlocal shard_queries
+        p = params or {}
+        if path == "about":
+            return {"storageQuota": {"limit": "1000000", "usage": "6000", "usageInDrive": "6000", "usageInDriveTrash": "0"}}
+        if path == "files/root":
+            return {"id": "root_id"}
+        if path == "changes/startPageToken":
+            return {"startPageToken": "tok_100"}
+        if path == "files":
+            q = p.get("q") or ""
+            if p.get("pageSize") == 1:
+                if "asc" in (p.get("orderBy") or ""):
+                    return {"files": [all_items[0]]}
+                return {"files": [all_items[-1]]}
+            if "modifiedTime" not in q:
+                # Force parallel sharding branch by pretending page 1 has nextPageToken
+                return {"files": all_items[:1], "nextPageToken": "p2"}
+            shard_queries += 1
+            m_ge = re.search(r"modifiedTime >= '([^']+)'", q)
+            m_lt = re.search(r"modifiedTime < '([^']+)'", q)
+            ge_dt = datetime.fromisoformat(m_ge.group(1).replace("Z", "+00:00")) if m_ge else None
+            lt_dt = datetime.fromisoformat(m_lt.group(1).replace("Z", "+00:00")) if m_lt else None
+            matched = []
+            for it in all_items:
+                dt = datetime.fromisoformat(it["modifiedTime"].replace("Z", "+00:00"))
+                if ge_dt and dt < ge_dt:
+                    continue
+                if lt_dt and dt >= lt_dt:
+                    continue
+                matched.append(it)
+            return {"files": matched}
+        raise AssertionError(f"Unexpected path: {path}")
+
+    c._api_request = fake_api_full  # type: ignore[method-assign]
+    assert c.start_scan()["ok"] is True
+    assert done_ev.wait(timeout=4.0)
+    assert shard_queries >= 12
+    assert last_done[-1]["mode"] == "full"
+    assert c.has_delta_token() is True
+    assert c.search_cached_items("")["total_indexed"] == 3
+
+    # Simulate restart loading cached change_token -> next scan uses Delta Sync (no files.list!)
+    done_ev.clear()
+    c2 = DriveCleaner(auth=FakeAuth(), on_event=on_ev, cache_path=cache_file)
+    assert c2.has_delta_token() is True
+
+    def fake_api_delta(method, path, params=None, json_body=None):
+        if path == "about":
+            return {"storageQuota": {"limit": "1000000", "usage": "8000", "usageInDrive": "8000", "usageInDriveTrash": "0"}}
+        if path == "changes":
+            assert (params or {}).get("pageToken") == "tok_100"
+            return {
+                "newStartPageToken": "tok_200",
+                "changes": [
+                    {"fileId": "f1", "removed": True},
+                    {
+                        "fileId": "f4",
+                        "removed": False,
+                        "file": {
+                            "id": "f4",
+                            "name": "Added_Delta_4.nef",
+                            "mimeType": "image/x-nikon-nef",
+                            "size": "4000",
+                            "parents": ["root_id"],
+                            "modifiedTime": "2026-12-01T10:00:00.000Z",
+                            "trashed": False,
+                            "ownedByMe": True,
+                        },
+                    },
+                ],
+            }
+        raise AssertionError(f"Delta sync should not call {path}")
+
+    c2._api_request = fake_api_delta  # type: ignore[method-assign]
+    assert c2.start_scan()["ok"] is True
+    assert done_ev.wait(timeout=3.0)
+    assert last_done[-1]["mode"] == "delta"
+    assert c2.search_cached_items("old_1")["total_matches"] == 0
+    assert c2.search_cached_items("added_delta")["total_matches"] == 1
+    assert c2.search_cached_items("")["total_indexed"] == 3

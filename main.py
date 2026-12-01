@@ -926,6 +926,7 @@ class AppBridge:
             "ok": True,
             "result": self._cleaner.get_last_result(),
             "scanning": self._cleaner.is_scanning(),
+            "has_delta": self._cleaner.has_delta_token(),
         }
 
     def cleaner_ensure_initial_scan(self) -> dict[str, Any]:
@@ -938,8 +939,8 @@ class AppBridge:
         res = self._cleaner.start_scan()
         return {"ok": bool(res.get("ok")), "started": bool(res.get("ok"))}
 
-    def cleaner_start_scan(self) -> dict[str, Any]:
-        return self._cleaner.start_scan()
+    def cleaner_start_scan(self, force_full: bool = False) -> dict[str, Any]:
+        return self._cleaner.start_scan(force_full=bool(force_full))
 
     def cleaner_cancel_scan(self) -> dict[str, Any]:
         self._cleaner.cancel_scan()

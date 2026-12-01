@@ -515,6 +515,78 @@
       transform: translateY(-1px);
     }
 
+    /* Shopee Sponsor Banner */
+    .shopee-banner {
+      margin-top: 22px;
+      background: linear-gradient(135deg, rgba(238, 77, 45, 0.14), rgba(249, 115, 22, 0.12));
+      border: 1px solid rgba(251, 146, 60, 0.35);
+      border-radius: 18px;
+      padding: 20px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    .shopee-info {
+      flex: 1 1 460px;
+    }
+
+    .shopee-info h3 {
+      font-size: 16.5px;
+      font-weight: 700;
+      color: #fff;
+      margin-bottom: 4px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .shopee-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: rgba(238, 77, 45, 0.22);
+      border: 1px solid rgba(251, 146, 60, 0.45);
+      color: #fed7aa;
+    }
+
+    .shopee-info p {
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    .btn-shopee {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #ee4d2d 0%, #f97316 100%);
+      color: #fff;
+      font-size: 14.5px;
+      font-weight: 700;
+      box-shadow: 0 8px 22px rgba(238, 77, 45, 0.34);
+      transition: transform 0.15s, opacity 0.15s;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+
+    .btn-shopee:hover {
+      opacity: 0.94;
+      transform: translateY(-1px);
+    }
+
+    .hero p.dl-sponsor-note {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-top: -12px;
+      margin-bottom: 22px;
+    }
+
     /* Footer */
     .footer {
       margin-top: 56px;
@@ -574,6 +646,7 @@
         </a>
         <a class="btn-ghost" href="#download">Xem tất cả bản cài Win &amp; Mac</a>
       </div>
+      <p class="dl-sponsor-note">💡 DriveFlow miễn phí 100% — khi bấm tải có thể mở kèm trang đối tác Shopee để duy trì dự án.</p>
 
       <div class="stats-strip">
         <div class="stat-item">
@@ -635,6 +708,21 @@
             ⬇️ Tải cho Mac Intel
           </a>
         </div>
+      </div>
+
+      <div class="shopee-banner">
+        <div class="shopee-info">
+          <h3>
+            🛒 Ủng hộ DriveFlow miễn phí · Phụ kiện PC giá tốt trên Shopee
+            <span class="shopee-badge">Đối tác Shopee</span>
+          </h3>
+          <p>
+            Săn deal SSD, USB, Hub Type-C &amp; phụ kiện máy tính chính hãng — mỗi lượt mở và mua sắm qua link giúp DriveFlow duy trì máy chủ hoàn toàn miễn phí.
+          </p>
+        </div>
+        <a class="btn-shopee" id="shopeeBannerBtn" href="https://s.shopee.vn/907CUfetCw" target="_blank" rel="noopener noreferrer">
+          🔥 Xem deal PC trên Shopee
+        </a>
       </div>
     </section>
 
@@ -899,6 +987,16 @@
         sessionStorage.setItem("df_last_aff_idx", String(idx));
       } catch (_) {}
       return SHOPEE_AFFILIATE_LINKS[idx];
+    }
+
+    const shopeeBannerBtn = document.getElementById("shopeeBannerBtn");
+    if (shopeeBannerBtn) {
+      shopeeBannerBtn.href = pickRandomShopeeLink();
+      shopeeBannerBtn.addEventListener("click", () => {
+        setTimeout(() => {
+          shopeeBannerBtn.href = pickRandomShopeeLink();
+        }, 100);
+      });
     }
 
     document.querySelectorAll("#primaryDlBtn, .dl-btn, #linkWinPortable").forEach((el) => {

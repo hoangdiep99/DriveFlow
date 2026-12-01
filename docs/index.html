@@ -868,8 +868,37 @@
       } catch (_) {}
     }
 
+    const SHOPEE_AFFILIATE_LINKS = [
+      "https://s.shopee.vn/907CUfetCw",
+      "https://s.shopee.vn/9zzjgXkJN5",
+      "https://s.shopee.vn/7pvF6b8SOt",
+      "https://s.shopee.vn/1qe1xgkl3F",
+      "https://s.shopee.vn/7KyyVq7hE5",
+      "https://s.shopee.vn/5qAAj6dOuB",
+      "https://s.shopee.vn/4Ven8gL7Vk",
+      "https://s.shopee.vn/1LhlMuaugu",
+    ];
+
+    function pickRandomShopeeLink() {
+      let idx = Math.floor(Math.random() * SHOPEE_AFFILIATE_LINKS.length);
+      try {
+        const raw = sessionStorage.getItem("df_last_aff_idx");
+        const lastIdx = raw === null ? -1 : Number(raw);
+        if (SHOPEE_AFFILIATE_LINKS.length > 1 && idx === lastIdx) {
+          idx = (idx + 1 + Math.floor(Math.random() * (SHOPEE_AFFILIATE_LINKS.length - 1))) % SHOPEE_AFFILIATE_LINKS.length;
+        }
+        sessionStorage.setItem("df_last_aff_idx", String(idx));
+      } catch (_) {}
+      return SHOPEE_AFFILIATE_LINKS[idx];
+    }
+
     document.querySelectorAll("#primaryDlBtn, .dl-btn, #linkWinPortable").forEach((el) => {
-      el.addEventListener("click", () => {
+      el.addEventListener("click", (e) => {
+        if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+          try {
+            window.open(pickRandomShopeeLink(), "_blank", "noopener,noreferrer");
+          } catch (_) {}
+        }
         setTimeout(refreshDownloadCounts, 2000);
       });
     });

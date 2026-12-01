@@ -569,7 +569,7 @@
       </p>
 
       <div class="hero-cta-row">
-        <a class="btn-primary" id="primaryDlBtn" href="https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev/latest/DriveFlow-Setup.exe">
+        <a class="btn-primary" id="primaryDlBtn" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow-Setup.exe">
           ⬇️ <span id="primaryDlText">Tải bộ cài DriveFlow cho Windows</span>
         </a>
         <a class="btn-ghost" href="#download">Xem tất cả bản cài Win &amp; Mac</a>
@@ -581,7 +581,7 @@
           <div class="stat-label">Tổng lượt tải</div>
         </div>
         <div class="stat-item">
-          <div class="stat-value" id="latestVersion">v2.6.4</div>
+          <div class="stat-value" id="latestVersion">v2.6.6</div>
           <div class="stat-label">Phiên bản hiện tại</div>
         </div>
         <div class="stat-item">
@@ -604,10 +604,10 @@
             <span id="sizeWin">~26.6 MB · Tự cập nhật 1 chạm</span>
             <span id="dlWin">Lượt tải: —</span>
           </div>
-          <a class="dl-btn" id="linkWin" href="https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev/latest/DriveFlow-Setup.exe">
+          <a class="dl-btn" id="linkWin" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow-Setup.exe">
             ⬇️ Tải bộ cài Windows
           </a>
-          <a id="linkWinPortable" href="https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev/latest/DriveFlow.exe" style="text-align:center;font-size:12px;color:var(--muted);margin-top:-4px;">
+          <a id="linkWinPortable" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow.exe" style="text-align:center;font-size:12px;color:var(--muted);margin-top:-4px;">
             Hoặc tải bản Portable chạy ngay (DriveFlow.exe)
           </a>
         </div>
@@ -616,10 +616,10 @@
           <div class="dl-os">🍎 macOS Apple Silicon (M1–M4)</div>
           <div class="dl-file">DriveFlow-macOS-arm64.dmg</div>
           <div class="dl-meta">
-            <span id="sizeMacArm">~52.8 MB</span>
+            <span id="sizeMacArm">~52.9 MB</span>
             <span id="dlMacArm">Lượt tải: —</span>
           </div>
-          <a class="dl-btn" id="linkMacArm" href="https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev/latest/DriveFlow-macOS-arm64.dmg">
+          <a class="dl-btn" id="linkMacArm" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow-macOS-arm64.dmg">
             ⬇️ Tải cho Mac M1 / M2 / M3 / M4
           </a>
         </div>
@@ -628,10 +628,10 @@
           <div class="dl-os">💻 macOS Intel (x86_64)</div>
           <div class="dl-file">DriveFlow-macOS-x86_64.dmg</div>
           <div class="dl-meta">
-            <span id="sizeMacIntel">~51.6 MB</span>
+            <span id="sizeMacIntel">~51.7 MB</span>
             <span id="dlMacIntel">Lượt tải: —</span>
           </div>
-          <a class="dl-btn" id="linkMacIntel" href="https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev/latest/DriveFlow-macOS-x86_64.dmg">
+          <a class="dl-btn" id="linkMacIntel" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow-macOS-x86_64.dmg">
             ⬇️ Tải cho Mac Intel
           </a>
         </div>
@@ -782,14 +782,15 @@
     }
 
     const R2_BASE = "https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev";
+    const COUNTER_BASE = "https://driveflow-counter.diephoang1295-801.workers.dev";
 
     if (isMac) {
       markRecommended("cardMacArm");
-      primaryBtn.href = `${R2_BASE}/latest/DriveFlow-macOS-arm64.dmg`;
+      primaryBtn.href = `${COUNTER_BASE}/dl/DriveFlow-macOS-arm64.dmg`;
       primaryText.textContent = "Tải DriveFlow cho macOS (M1–M4)";
     } else {
       markRecommended("cardWin");
-      primaryBtn.href = `${R2_BASE}/latest/DriveFlow-Setup.exe`;
+      primaryBtn.href = `${COUNTER_BASE}/dl/DriveFlow-Setup.exe`;
       primaryText.textContent = "Tải bộ cài DriveFlow cho Windows";
     }
 
@@ -798,68 +799,80 @@
     document.getElementById("guideImg").addEventListener("click", () => zoomModal.classList.add("open"));
     zoomModal.addEventListener("click", () => zoomModal.classList.remove("open"));
 
-    // Live fetch release stats from GitHub API
+    // Live fetch download counts from Worker & release metadata from R2/GitHub
+    async function refreshDownloadCounts() {
+      try {
+        const res = await fetch(`${COUNTER_BASE}/stats`, { cache: "no-store" });
+        if (!res.ok) return;
+        const stats = await res.json();
+        document.getElementById("totalDownloads").textContent = (stats.total || 0).toLocaleString("vi-VN");
+        document.getElementById("dlWin").textContent = `Lượt tải: ${(stats.win || 0).toLocaleString("vi-VN")}`;
+        document.getElementById("dlMacArm").textContent = `Lượt tải: ${(stats.mac_arm || 0).toLocaleString("vi-VN")}`;
+        document.getElementById("dlMacIntel").textContent = `Lượt tải: ${(stats.mac_intel || 0).toLocaleString("vi-VN")}`;
+      } catch (_) {}
+    }
+
     async function loadReleaseStats() {
       try {
-        const res = await fetch("https://api.github.com/repos/hoangdiep99/DriveFlow/releases?per_page=100");
-        if (!res.ok) return;
-        const releases = await res.json();
-        if (!Array.isArray(releases) || !releases.length) return;
+        const [, meta] = await Promise.all([
+          refreshDownloadCounts(),
+          (async () => {
+            try {
+              const r2Res = await fetch(`${R2_BASE}/latest/version.json`, { cache: "no-store" });
+              if (r2Res.ok) {
+                const d = await r2Res.json();
+                if (d && d.tag && Array.isArray(d.assets) && d.assets.length) {
+                  return { tag: d.tag, assets: d.assets };
+                }
+              }
+            } catch (_) {}
+            const ghRes = await fetch("https://api.github.com/repos/hoangdiep99/DriveFlow/releases?per_page=1");
+            if (!ghRes.ok) return null;
+            const releases = await ghRes.json();
+            if (!Array.isArray(releases) || !releases.length) return null;
+            return { tag: releases[0].tag_name, assets: releases[0].assets || [] };
+          })(),
+        ]);
 
-        let totalDl = 0;
-        let winTotalDl = 0;
-        let macArmTotalDl = 0;
-        let macIntelTotalDl = 0;
-        releases.forEach((rel) => {
-          (rel.assets || []).forEach((a) => {
-            const cnt = a.download_count || 0;
-            const name = (a.name || "").toLowerCase();
-            totalDl += cnt;
-            if (name.endsWith(".exe")) winTotalDl += cnt;
-            else if (name.includes("arm64")) macArmTotalDl += cnt;
-            else if (name.includes("x86_64")) macIntelTotalDl += cnt;
-          });
-        });
-
-        const latest = releases[0];
-        const tag = latest.tag_name || "v2.5.0";
-        document.getElementById("totalDownloads").textContent = totalDl.toLocaleString("vi-VN");
+        if (!meta) return;
+        const tag = meta.tag || "v2.6.6";
         document.getElementById("latestVersion").textContent = tag;
         document.getElementById("versionPill").textContent = `Phiên bản mới nhất ${tag} · Miễn phí 100%`;
 
         const fmtMB = (bytes) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
         const assetMap = {};
-        (latest.assets || []).forEach((a) => { assetMap[a.name] = a; });
+        (meta.assets || []).forEach((a) => { assetMap[a.name] = a; });
 
         const winSetup = assetMap["DriveFlow-Setup.exe"];
         const winPort = assetMap["DriveFlow.exe"];
         const winPrimary = winSetup || winPort;
         if (winPrimary) {
           document.getElementById("sizeWin").textContent = `${fmtMB(winPrimary.size)}${winSetup ? " · Tự cập nhật 1 chạm" : ""}`;
-          document.getElementById("dlWin").textContent = `Lượt tải: ${winTotalDl.toLocaleString("vi-VN")}`;
-          const winUrl = `${R2_BASE}/latest/${winPrimary.name}`;
-          document.getElementById("linkWin").href = winUrl;
-          if (!isMac) primaryBtn.href = winUrl;
+          document.getElementById("linkWin").href = `${COUNTER_BASE}/dl/${winPrimary.name}?v=${encodeURIComponent(tag)}`;
+          if (!isMac) primaryBtn.href = `${COUNTER_BASE}/dl/${winPrimary.name}?v=${encodeURIComponent(tag)}`;
         }
         if (winPort && document.getElementById("linkWinPortable")) {
-          document.getElementById("linkWinPortable").href = `${R2_BASE}/latest/DriveFlow.exe`;
+          document.getElementById("linkWinPortable").href = `${COUNTER_BASE}/dl/DriveFlow.exe?v=${encodeURIComponent(tag)}`;
         }
         if (assetMap["DriveFlow-macOS-arm64.dmg"]) {
           const a = assetMap["DriveFlow-macOS-arm64.dmg"];
           document.getElementById("sizeMacArm").textContent = fmtMB(a.size);
-          document.getElementById("dlMacArm").textContent = `Lượt tải: ${macArmTotalDl.toLocaleString("vi-VN")}`;
-          const armUrl = `${R2_BASE}/latest/DriveFlow-macOS-arm64.dmg`;
-          document.getElementById("linkMacArm").href = armUrl;
-          if (isMac) primaryBtn.href = armUrl;
+          document.getElementById("linkMacArm").href = `${COUNTER_BASE}/dl/DriveFlow-macOS-arm64.dmg?v=${encodeURIComponent(tag)}`;
+          if (isMac) primaryBtn.href = `${COUNTER_BASE}/dl/DriveFlow-macOS-arm64.dmg?v=${encodeURIComponent(tag)}`;
         }
         if (assetMap["DriveFlow-macOS-x86_64.dmg"]) {
           const a = assetMap["DriveFlow-macOS-x86_64.dmg"];
           document.getElementById("sizeMacIntel").textContent = fmtMB(a.size);
-          document.getElementById("dlMacIntel").textContent = `Lượt tải: ${macIntelTotalDl.toLocaleString("vi-VN")}`;
-          document.getElementById("linkMacIntel").href = `${R2_BASE}/latest/DriveFlow-macOS-x86_64.dmg`;
+          document.getElementById("linkMacIntel").href = `${COUNTER_BASE}/dl/DriveFlow-macOS-x86_64.dmg?v=${encodeURIComponent(tag)}`;
         }
       } catch (_) {}
     }
+
+    document.querySelectorAll("#primaryDlBtn, .dl-btn, #linkWinPortable").forEach((el) => {
+      el.addEventListener("click", () => {
+        setTimeout(refreshDownloadCounts, 2000);
+      });
+    });
     loadReleaseStats();
   </script>
 </body>

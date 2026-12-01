@@ -19,3 +19,5 @@ assets/icon.icns
 assets/icon.iconset/
 .DS_Store
 Thumbs.db
+node_modules/
+.wrangler/

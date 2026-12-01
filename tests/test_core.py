@@ -1108,3 +1108,29 @@ def test_download_job_files_status_and_preview_counts(tmp_path: Path, monkeypatc
     assert prev["total_bytes"] == 6500
     assert prev["ext_bytes"][".nef"] == 1000
     assert prev["ext_bytes"][".mp4"] == 5000
+
+
+def test_record_download_hit_extracts_filename_and_handles_errors(monkeypatch):
+    import requests as _req
+    from core import updater
+
+    posted = []
+
+    class FakePostResp:
+        def __init__(self, code: int):
+            self.status_code = code
+
+    def fake_post(url, headers=None, timeout=2.0):
+        posted.append((url, timeout))
+        return FakePostResp(204)
+
+    monkeypatch.setattr(_req, "post", fake_post)
+    assert updater.record_download_hit("https://pub-x.r2.dev/v2.6.6/DriveFlow-Setup.exe?foo=1") is True
+    assert posted[-1][0] == f"{updater.COUNTER_BASE}/hit/DriveFlow-Setup.exe"
+    assert updater.record_download_hit("https://example.com/not-installer.txt") is False
+
+    def broken_post(*args, **kwargs):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(_req, "post", broken_post)
+    assert updater.record_download_hit("DriveFlow-macOS-arm64.dmg") is False

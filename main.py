@@ -27,7 +27,12 @@ from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
 from core.notifier import notify_desktop, trigger_power_action
-from core.updater import check_for_updates, download_installer, launch_windows_installer
+from core.updater import (
+    check_for_updates,
+    download_installer,
+    launch_windows_installer,
+    record_download_hit,
+)
 from core.uploader import VIRTUAL_ROOTS, DriveExplorer, UploadManager
 
 
@@ -668,6 +673,9 @@ class AppBridge:
                         open_url = fallback_url
                 except Exception:
                     open_url = fallback_url
+            threading.Thread(
+                target=record_download_hit, args=(open_url,), daemon=True
+            ).start()
             self.open_external_url(open_url)
             return {"ok": True, "mode": "browser"}
 
@@ -734,6 +742,7 @@ class AppBridge:
                     fallback_url=fallback_url,
                     on_status=_on_status,
                 )
+                record_download_hit(target_url, timeout=2.0)
                 self._emit_to_ui(
                     "update_progress",
                     {"stage": "installing", "percent": 100, "version": version},

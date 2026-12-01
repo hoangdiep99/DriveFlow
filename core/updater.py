@@ -22,6 +22,26 @@ from core.config import APP_VERSION, format_network_error_vi, maybe_enable_ipv4_
 GITHUB_REPO = "hoangdiep99/DriveFlow"
 LANDING_PAGE_URL = "https://hoangdiep99.github.io/DriveFlow/"
 R2_MIRROR_BASE = "https://pub-aee4bd130ff54b7b98e4ea7eb853fea5.r2.dev"
+COUNTER_BASE = "https://driveflow-counter.diephoang1295-801.workers.dev"
+
+
+def record_download_hit(url_or_filename: str, timeout: float = 2.0) -> bool:
+    """Increment the central Cloudflare download counter for an in-app update download."""
+    if not COUNTER_BASE or not url_or_filename:
+        return False
+    raw = str(url_or_filename).strip().split("?", 1)[0].rstrip("/")
+    filename = raw.rsplit("/", 1)[-1]
+    if not filename.lower().endswith((".exe", ".dmg")):
+        return False
+    try:
+        resp = requests.post(
+            f"{COUNTER_BASE.rstrip('/')}/hit/{filename}",
+            headers={"User-Agent": f"DriveFlow/{APP_VERSION}"},
+            timeout=timeout,
+        )
+        return 200 <= resp.status_code < 300
+    except Exception:
+        return False
 
 
 def parse_version(tag: str) -> tuple[int, ...]:

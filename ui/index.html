@@ -21,7 +21,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>DriveFlow</h1>
-            <span class="version-badge" id="versionBadge">v2.6.6</span>
+            <span class="version-badge" id="versionBadge">v2.6.7</span>
           </div>
         </div>
       </div>
@@ -150,8 +150,12 @@
           <button class="btn-mini" id="expHomeBtn" title="Về My Drive">My Drive</button>
           <button class="btn-mini" id="expUpBtn" title="Lên 1 cấp">↑ Lên</button>
           <div class="breadcrumbs" id="expBreadcrumbs"></div>
-          <input type="text" id="expSearchInput" class="text-input exp-search" placeholder="Tìm hoặc dán link folder Drive..." />
-          <button class="btn-mini" id="expRefreshBtn">↻</button>
+          <div class="exp-search-wrap">
+            <input type="text" id="expSearchInput" class="text-input exp-search" placeholder="Tìm nhanh trong bản quét tạm hoặc dán link..." />
+            <button class="exp-search-clear hidden" id="expSearchClearBtn" title="Xoá tìm kiếm">✕</button>
+          </div>
+          <button class="btn-mini" id="expSearchBtn" title="Tìm kiếm ngay">🔍</button>
+          <button class="btn-mini" id="expRefreshBtn" title="Làm mới">↻</button>
         </div>
 
         <div class="explorer-toolbar">
@@ -206,6 +210,7 @@
             <div class="exp-drop-hint hidden" id="expDropHint">
               <div>↑ Thả file hoặc thư mục vào đây để tải lên Drive</div>
             </div>
+            <div class="exp-search-banner hidden" id="expSearchBanner"></div>
             <div class="explorer-content view-md" id="explorerList">
               <div class="empty-state">Bấm vào tab này sau khi kết nối Google Drive để duyệt và tải file lên.</div>
             </div>
@@ -308,7 +313,7 @@
 
     <!-- Footer -->
     <footer class="footer" id="footerText">
-      DriveFlow v2.6.6 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
+      DriveFlow v2.6.7 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
     </footer>
   </div>
 

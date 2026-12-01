@@ -1055,10 +1055,36 @@ body {
   text-decoration: underline;
 }
 
+.exp-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 265px;
+  max-width: 34vw;
+}
+
 .exp-search {
-  max-width: 240px;
-  padding: 7px 10px;
+  width: 100%;
+  padding: 7px 26px 7px 10px;
   font-size: 12.5px;
+}
+
+.exp-search-clear {
+  position: absolute;
+  right: 6px;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 4px;
+}
+
+.exp-search-clear:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.1);
 }
 
 .explorer-toolbar {
@@ -1641,6 +1667,47 @@ body {
   font-weight: 600;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
   z-index: 25;
+}
+
+.exp-search-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 12px;
+  background: rgba(56, 189, 248, 0.08);
+  border-bottom: 1px solid var(--card-border);
+  font-size: 12px;
+  color: #bae6fd;
+  flex-shrink: 0;
+}
+
+.exp-search-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.exp-item-path {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 2px;
+}
+
+.exp-row-path {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-left: auto;
+  padding-left: 10px;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .exp-item.cut {

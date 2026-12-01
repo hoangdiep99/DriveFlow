@@ -1134,3 +1134,78 @@ def test_record_download_hit_extracts_filename_and_handles_errors(monkeypatch):
 
     monkeypatch.setattr(_req, "post", broken_post)
     assert updater.record_download_hit("DriveFlow-macOS-arm64.dmg") is False
+
+
+def test_cleaner_cached_search_and_sync(tmp_path: Path):
+    import threading
+    from core.cleaner import DriveCleaner
+    from core.config import FOLDER_MIME
+    from core.drive_auth import DriveAuthManager
+
+    class FakeAuth(DriveAuthManager):
+        def get_access_token(self):
+            return "fake-token"
+
+    cache_file = tmp_path / "cleaner_cache.json.gz"
+    done_ev = threading.Event()
+
+    def on_ev(name: str, payload: dict):
+        if payload.get("stage") == "done":
+            done_ev.set()
+
+    c = DriveCleaner(auth=FakeAuth(), on_event=on_ev, cache_path=cache_file)
+
+    # Without cache yet
+    empty_res = c.search_cached_items("cuoi")
+    assert empty_res["has_cache"] is False
+    assert empty_res["items"] == []
+
+    raw_items = [
+        {"id": "fld1", "name": "Ảnh Cưới 2026", "mimeType": FOLDER_MIME, "parents": ["root_id"], "modifiedTime": "2026-11-20T08:00:00Z"},
+        {"id": "fld2", "name": "File Gốc RAW", "mimeType": FOLDER_MIME, "parents": ["fld1"], "modifiedTime": "2026-11-21T08:00:00Z"},
+        {"id": "f1", "name": "DSC_0001_Cuoi.NEF", "mimeType": "image/x-nikon-nef", "size": "32000000", "parents": ["fld2"], "modifiedTime": "2026-11-22T09:15:00Z"},
+        {"id": "f2", "name": "Hợp Đồng Chụp Ảnh.pdf", "mimeType": "application/pdf", "size": "500000", "parents": ["root_id"], "modifiedTime": "2026-11-23T10:00:00Z"},
+    ]
+
+    def fake_api(method, path, params=None, json_body=None):
+        if path == "about":
+            return {"storageQuota": {"limit": "1000000000", "usage": "32500000", "usageInDrive": "32500000", "usageInDriveTrash": "0"}}
+        if path == "files/root":
+            return {"id": "root_id"}
+        if path == "files":
+            return {"files": raw_items}
+        return {}
+
+    c._api_request = fake_api  # type: ignore[method-assign]
+    assert c.start_scan()["ok"] is True
+    assert done_ev.wait(timeout=3.0)
+
+    # Accent-insensitive Vietnamese search across whole cached tree
+    r1 = c.search_cached_items("anh cuoi")
+    assert r1["has_cache"] is True
+    assert r1["total_indexed"] == 4
+    assert r1["total_matches"] == 1
+    assert r1["items"][0]["id"] == "fld1"
+    assert r1["items"][0]["folder_path"] == "My Drive"
+
+    # Nested file retains full folder_path & breadcrumbs
+    r2 = c.search_cached_items("dsc cuoi")
+    assert r2["total_matches"] == 1
+    hit = r2["items"][0]
+    assert hit["id"] == "f1"
+    assert hit["parent_id"] == "fld2"
+    assert hit["folder_path"] == "My Drive / Ảnh Cưới 2026 / File Gốc RAW"
+    assert [b["id"] for b in hit["breadcrumbs"]] == ["root", "fld1", "fld2"]
+
+    # Sync rename, add folder, move, and trash keep cached search consistent
+    c.sync_cache_rename("f2", "Hop Dong Chinh Thuc.pdf")
+    assert c.search_cached_items("hop dong")["items"][0]["name"] == "Hop Dong Chinh Thuc.pdf"
+
+    c.sync_cache_add_folder({"id": "fld3", "name": "Backup Raw"}, "fld1")
+    assert c.search_cached_items("backup raw")["items"][0]["folder_path"] == "My Drive / Ảnh Cưới 2026"
+
+    c.sync_cache_move(["f1"], "fld3")
+    assert c.search_cached_items("dsc cuoi")["items"][0]["folder_path"] == "My Drive / Ảnh Cưới 2026 / Backup Raw"
+
+    c.sync_cache_trash(["f1"])
+    assert c.search_cached_items("dsc cuoi")["total_matches"] == 0

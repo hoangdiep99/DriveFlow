@@ -434,12 +434,15 @@ class AppBridge:
             self._auth.connect_oauth()
             payload = self._auth_payload()
             self._emit_to_ui("auth", payload)
+            self._cleaner.clear_cache()
+            self._cleaner.start_scan()
             return {"ok": True, "auth": payload}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
     def disconnect_oauth(self) -> dict[str, Any]:
         self._auth.disconnect()
+        self._cleaner.cancel_scan()
         self._cleaner.clear_cache()
         payload = self._auth_payload()
         self._emit_to_ui("auth", payload)
@@ -469,6 +472,13 @@ class AppBridge:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def explorer_search_cached(self, query: str = "") -> dict[str, Any]:
+        try:
+            res = self._cleaner.search_cached_items(query)
+            return {"ok": True, "data": res}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def explorer_upload_paths(self, paths: list[str], folder_id: str = "", folder_name: str = "") -> dict[str, Any]:
         target_id = folder_id or self._current_exp_folder_id or "root"
         if target_id in VIRTUAL_ROOTS:
@@ -490,7 +500,9 @@ class AppBridge:
         try:
             if not name.strip():
                 return {"ok": False, "error": "Tên thư mục không được trống."}
-            created = self._explorer.create_folder(parent_id or "root", name.strip())
+            pid = parent_id or "root"
+            created = self._explorer.create_folder(pid, name.strip())
+            self._cleaner.sync_cache_add_folder(created, pid)
             return {"ok": True, "folder": created}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -506,6 +518,7 @@ class AppBridge:
     def explorer_rename(self, file_id: str, new_name: str) -> dict[str, Any]:
         try:
             self._explorer.rename_item(file_id, new_name)
+            self._cleaner.sync_cache_rename(file_id, new_name.strip())
             return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -513,6 +526,7 @@ class AppBridge:
     def explorer_trash(self, file_id: str) -> dict[str, Any]:
         try:
             self._explorer.trash_item(file_id)
+            self._cleaner.sync_cache_trash([file_id])
             return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -525,9 +539,11 @@ class AppBridge:
         def _run() -> None:
             self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang xoá {len(ids)} mục..."})
             err_msg = ""
+            trashed_ok: list[str] = []
             for idx, fid in enumerate(ids, 1):
                 try:
                     self._explorer.trash_item(fid)
+                    trashed_ok.append(fid)
                     if len(ids) > 1:
                         self._emit_to_ui(
                             "explorer_op",
@@ -535,6 +551,8 @@ class AppBridge:
                         )
                 except Exception as exc:
                     err_msg = str(exc)
+            if trashed_ok:
+                self._cleaner.sync_cache_trash(trashed_ok)
             self._emit_to_ui(
                 "explorer_op",
                 {"busy": False, "done": True, "refresh": True, "error": err_msg},
@@ -554,10 +572,12 @@ class AppBridge:
             verb = "Đang di chuyển" if mode == "cut" else "Đang sao chép"
             self._emit_to_ui("explorer_op", {"busy": True, "message": f"{verb} {len(ids)} mục..."})
             err_msg = ""
+            moved_ok: list[str] = []
             for idx, fid in enumerate(ids, 1):
                 try:
                     if mode == "cut":
                         self._explorer.move_item(fid, target_folder_id or "root")
+                        moved_ok.append(fid)
                     else:
                         self._explorer.copy_item(fid, target_folder_id or "root")
                     if len(ids) > 1:
@@ -567,6 +587,8 @@ class AppBridge:
                         )
                 except Exception as exc:
                     err_msg = str(exc)
+            if mode == "cut" and moved_ok:
+                self._cleaner.sync_cache_move(moved_ok, target_folder_id or "root")
             self._emit_to_ui(
                 "explorer_op",
                 {"busy": False, "done": True, "refresh": True, "error": err_msg},
@@ -900,7 +922,21 @@ class AppBridge:
 
     # --- Storage Cleaner API ---
     def cleaner_get_cached(self) -> dict[str, Any]:
-        return {"ok": True, "result": self._cleaner.get_last_result()}
+        return {
+            "ok": True,
+            "result": self._cleaner.get_last_result(),
+            "scanning": self._cleaner.is_scanning(),
+        }
+
+    def cleaner_ensure_initial_scan(self) -> dict[str, Any]:
+        if not self._auth.get_access_token():
+            return {"ok": False, "started": False}
+        if self._cleaner.get_last_result() is not None:
+            return {"ok": True, "started": False, "cached": True}
+        if self._cleaner.is_scanning():
+            return {"ok": True, "started": False, "scanning": True}
+        res = self._cleaner.start_scan()
+        return {"ok": bool(res.get("ok")), "started": bool(res.get("ok"))}
 
     def cleaner_start_scan(self) -> dict[str, Any]:
         return self._cleaner.start_scan()

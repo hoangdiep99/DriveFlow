@@ -8,6 +8,7 @@ import os
 import random
 import threading
 import time
+import unicodedata
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -28,6 +29,15 @@ _VIDEO_EXTS = {
 _ARCHIVE_EXTS = {
     ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso", ".dmg",
 }
+
+
+def _fold_search_text(text: str) -> str:
+    """Lowercase and strip Vietnamese/Unicode diacritics for forgiving search matching."""
+    if not text:
+        return ""
+    s = text.replace("đ", "d").replace("Đ", "d").lower()
+    decomposed = unicodedata.normalize("NFKD", s)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
 def classify_file_category(name: str, mime_type: str = "") -> tuple[str, str]:
@@ -399,6 +409,10 @@ class DriveCleaner:
         with self._lock:
             return self._last_result
 
+    def is_scanning(self) -> bool:
+        with self._lock:
+            return self._scanning
+
     def cancel_scan(self) -> None:
         self._cancel_event.set()
 
@@ -564,3 +578,231 @@ class DriveCleaner:
             return {"ok": True, "result": updated_res}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    def search_cached_items(self, query: str, limit: int = 300) -> dict[str, Any]:
+        """Instant offline search across cached Google Drive scan metadata."""
+        self._ensure_cache_loaded()
+        with self._lock:
+            raw_items = list(self._raw_items)
+            root_id = self._root_id
+            scanned_at = (self._last_result or {}).get("scanned_at") or ""
+
+        if not raw_items:
+            return {
+                "has_cache": False,
+                "scanned_at": "",
+                "total_indexed": 0,
+                "total_matches": 0,
+                "items": [],
+            }
+
+        folders: dict[str, dict[str, Any]] = {}
+        active_items: list[dict[str, Any]] = []
+        for it in raw_items:
+            if it.get("trashed") or not it.get("id"):
+                continue
+            active_items.append(it)
+            if (it.get("mimeType") or "") == FOLDER_MIME:
+                folders[it["id"]] = it
+
+        trail_cache: dict[str, tuple[str, list[dict[str, str]]]] = {}
+
+        def resolve_location(parent_id: str) -> tuple[str, list[dict[str, str]]]:
+            if not parent_id or parent_id == "root" or parent_id == root_id:
+                return "My Drive", [{"id": "root", "name": "My Drive"}]
+            if parent_id in trail_cache:
+                return trail_cache[parent_id]
+
+            chain: list[dict[str, str]] = []
+            seen: set[str] = set()
+            cur: Optional[str] = parent_id
+            reached_root = False
+            while cur and cur not in seen:
+                seen.add(cur)
+                if cur == root_id:
+                    reached_root = True
+                    break
+                node = folders.get(cur)
+                if not node:
+                    break
+                chain.append({"id": cur, "name": node.get("name") or cur})
+                parents = node.get("parents") or []
+                cur = parents[0] if parents else None
+                if not cur:
+                    reached_root = True
+                    break
+            chain.reverse()
+            if reached_root or not root_id:
+                crumbs = [{"id": "root", "name": "My Drive"}] + chain
+                path_str = "My Drive" + ((" / " + " / ".join(c["name"] for c in chain)) if chain else "")
+            else:
+                crumbs = chain or [{"id": "root", "name": "My Drive"}]
+                path_str = " / ".join(c["name"] for c in chain) if chain else "My Drive"
+            trail_cache[parent_id] = (path_str, crumbs)
+            return path_str, crumbs
+
+        q_raw = (query or "").strip().lower()
+        q_folded = _fold_search_text(q_raw)
+        tokens_folded = [t for t in q_folded.split() if t]
+        tokens_raw = [t for t in q_raw.split() if t]
+
+        matches: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
+        for it in active_items:
+            name = it.get("name") or it["id"]
+            name_low = name.lower()
+            name_folded = _fold_search_text(name)
+
+            if tokens_folded:
+                if not all(tok in name_folded for tok in tokens_folded):
+                    continue
+                if name_low == q_raw or name_folded == q_folded:
+                    rank = 0
+                elif name_low.startswith(q_raw) or name_folded.startswith(q_folded):
+                    rank = 1
+                elif all(tok in name_low for tok in tokens_raw):
+                    rank = 2
+                else:
+                    rank = 3
+            else:
+                rank = 2
+
+            mime = it.get("mimeType") or ""
+            is_folder = mime == FOLDER_MIME
+            parents = list(it.get("parents") or [])
+            parent_id = parents[0] if parents else ""
+            if parent_id == root_id:
+                parent_id = "root"
+            folder_path, breadcrumbs = resolve_location(parent_id)
+
+            entry = {
+                "id": it["id"],
+                "name": name,
+                "mimeType": mime,
+                "is_folder": is_folder,
+                "size": int(it.get("size") or it.get("quotaBytesUsed") or 0),
+                "modifiedTime": (it.get("modifiedTime") or "")[:16].replace("T", " "),
+                "webViewLink": it.get("webViewLink") or f"https://drive.google.com/open?id={it['id']}",
+                "shared": bool(it.get("shared", False)),
+                "thumbnailLink": it.get("thumbnailLink") or "",
+                "hasThumbnail": bool(it.get("thumbnailLink")),
+                "parent_id": parent_id or "root",
+                "folder_path": folder_path,
+                "breadcrumbs": breadcrumbs,
+                "from_cache": True,
+            }
+            matches.append(((rank, 0 if is_folder else 1, name_low), entry))
+
+        matches.sort(key=lambda x: x[0])
+        total_matches = len(matches)
+        capped = [m[1] for m in matches[: max(1, limit)]]
+
+        return {
+            "has_cache": True,
+            "scanned_at": scanned_at,
+            "total_indexed": len(active_items),
+            "total_matches": total_matches,
+            "items": capped,
+        }
+
+    def sync_cache_rename(self, file_id: str, new_name: str) -> None:
+        """Keep cached scan in sync when an item is renamed in Explorer."""
+        self._ensure_cache_loaded()
+        changed = False
+        with self._lock:
+            if not self._raw_items:
+                return
+            for it in self._raw_items:
+                if it.get("id") == file_id:
+                    it["name"] = new_name
+                    changed = True
+                    break
+            if changed:
+                self._last_result = analyze_drive_items(
+                    self._raw_items, quota_info=self._quota_info, root_id=self._root_id
+                )
+            snap_items = list(self._raw_items)
+            snap_quota = dict(self._quota_info)
+            snap_root = self._root_id
+            snap_res = self._last_result
+        if changed and snap_res:
+            self._save_cache(snap_items, snap_quota, snap_root, snap_res)
+
+    def sync_cache_trash(self, file_ids: list[str]) -> None:
+        """Keep cached scan in sync when items are trashed in Explorer."""
+        ids = {x for x in (file_ids or []) if x}
+        if not ids:
+            return
+        self._ensure_cache_loaded()
+        changed = False
+        with self._lock:
+            if not self._raw_items:
+                return
+            before = len(self._raw_items)
+            self._raw_items = [it for it in self._raw_items if it.get("id") not in ids]
+            changed = len(self._raw_items) != before
+            if changed:
+                self._last_result = analyze_drive_items(
+                    self._raw_items, quota_info=self._quota_info, root_id=self._root_id
+                )
+            snap_items = list(self._raw_items)
+            snap_quota = dict(self._quota_info)
+            snap_root = self._root_id
+            snap_res = self._last_result
+        if changed and snap_res:
+            self._save_cache(snap_items, snap_quota, snap_root, snap_res)
+
+    def sync_cache_add_folder(self, folder: dict[str, Any], parent_id: str) -> None:
+        """Keep cached scan in sync when a new folder is created in Explorer."""
+        if not folder or not folder.get("id"):
+            return
+        self._ensure_cache_loaded()
+        with self._lock:
+            if not self._raw_items:
+                return
+            resolved_parent = self._root_id if parent_id == "root" and self._root_id else parent_id
+            self._raw_items.append(
+                {
+                    "id": folder["id"],
+                    "name": folder.get("name") or folder["id"],
+                    "mimeType": FOLDER_MIME,
+                    "size": 0,
+                    "parents": [resolved_parent] if resolved_parent else [],
+                    "modifiedTime": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+                    "webViewLink": folder.get("webViewLink") or f"https://drive.google.com/open?id={folder['id']}",
+                }
+            )
+            self._last_result = analyze_drive_items(
+                self._raw_items, quota_info=self._quota_info, root_id=self._root_id
+            )
+            snap_items = list(self._raw_items)
+            snap_quota = dict(self._quota_info)
+            snap_root = self._root_id
+            snap_res = self._last_result
+        if snap_res:
+            self._save_cache(snap_items, snap_quota, snap_root, snap_res)
+
+    def sync_cache_move(self, file_ids: list[str], target_folder_id: str) -> None:
+        """Keep cached scan in sync when items are moved in Explorer."""
+        ids = {x for x in (file_ids or []) if x}
+        if not ids:
+            return
+        self._ensure_cache_loaded()
+        changed = False
+        with self._lock:
+            if not self._raw_items:
+                return
+            resolved_parent = self._root_id if target_folder_id == "root" and self._root_id else target_folder_id
+            for it in self._raw_items:
+                if it.get("id") in ids:
+                    it["parents"] = [resolved_parent] if resolved_parent else []
+                    changed = True
+            if changed:
+                self._last_result = analyze_drive_items(
+                    self._raw_items, quota_info=self._quota_info, root_id=self._root_id
+                )
+            snap_items = list(self._raw_items)
+            snap_quota = dict(self._quota_info)
+            snap_root = self._root_id
+            snap_res = self._last_result
+        if changed and snap_res:
+            self._save_cache(snap_items, snap_quota, snap_root, snap_res)

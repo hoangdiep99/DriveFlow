@@ -419,6 +419,7 @@ class UploadJob:
     eta_sec: float = 0.0
     elapsed_sec: float = 0.0
     error_message: str = ""
+    interrupted_by_shutdown: bool = field(default=False, repr=False)
     tasks: list[UploadFileTask] = field(default_factory=list, repr=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -579,9 +580,9 @@ class UploadManager:
                 if not isinstance(item, dict):
                     continue
                 jid = item.get("job_id") or uuid.uuid4().hex[:10]
-                status = item.get("status", "done")
-                if status in ("queued", "preparing", "uploading"):
-                    status = "paused"
+                raw_status = item.get("status", "done")
+                interrupted = raw_status in ("queued", "preparing", "uploading")
+                status = "paused" if interrupted else raw_status
                 raw_tasks = item.get("tasks") or []
                 tasks = [UploadFileTask.from_dict(t) for t in raw_tasks if isinstance(t, dict)]
                 local_paths = list(item.get("local_paths") or [])
@@ -604,6 +605,7 @@ class UploadManager:
                     uploaded_bytes=int(item.get("uploaded_bytes") or 0),
                     elapsed_sec=float(item.get("elapsed_sec") or 0.0),
                     error_message=item.get("error_message") or "",
+                    interrupted_by_shutdown=interrupted,
                     tasks=tasks,
                 )
                 if job.status == "paused":
@@ -612,6 +614,17 @@ class UploadManager:
                 self._job_order.append(jid)
         except Exception:
             pass
+
+    def get_interrupted_job_ids(self) -> list[str]:
+        """Return and consume IDs of upload jobs interrupted by unexpected shutdown/power loss."""
+        with self._lock:
+            out: list[str] = []
+            for jid in reversed(self._job_order):
+                job = self._jobs.get(jid)
+                if job and job.interrupted_by_shutdown and job.status == "paused":
+                    job.interrupted_by_shutdown = False
+                    out.append(jid)
+            return out
 
     def set_speed_limit_mbps(self, mbps: float) -> None:
         self.limiter.set_limit_mbps(max(0.0, float(mbps or 0)))

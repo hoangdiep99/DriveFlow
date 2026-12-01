@@ -1321,3 +1321,194 @@ def test_cleaner_parallel_sharded_scan_and_delta_sync(tmp_path: Path):
     assert c2.search_cached_items("old_1")["total_matches"] == 0
     assert c2.search_cached_items("added_delta")["total_matches"] == 1
     assert c2.search_cached_items("")["total_indexed"] == 3
+
+
+def test_download_history_persistence_and_crash_resume_without_duplicates(tmp_path: Path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import re as _re
+    import threading
+    from core.downloader import DownloadJob, DownloadManager, FileTask
+    from core.drive_auth import DriveAuthManager
+    from core.drive_parser import parse_single_link
+
+    hist_file = tmp_path / "history.json"
+    out_dir = tmp_path / "dl"
+    out_dir.mkdir()
+
+    payload_done = b"DONE_" * 200
+    payload_almost = b"ALMOST_" * 200
+    payload_part = bytes((i * 19 + 5) % 256 for i in range(65536))
+    half = len(payload_part) // 2
+
+    (out_dir / "done.bin").write_bytes(payload_done)
+    (out_dir / "almost.bin").write_bytes(payload_almost)
+    (out_dir / "partial.bin.part").write_bytes(payload_part[:half])
+
+    state = {"requested_ids": [], "resumed_start": None}
+
+    class CrashResumeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            fid = self.path.rsplit("/", 1)[-1].split("?")[0]
+            state["requested_ids"].append(fid)
+            assert fid == "f_part", f"Should only download partial file, not {fid}"
+            rng = self.headers.get("Range", "")
+            m = _re.match(r"bytes=(\d+)-", rng)
+            assert m, f"Expected Range resume header, got: {rng}"
+            start = int(m.group(1))
+            state["resumed_start"] = start
+            rest = payload_part[start:]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(payload_part) - 1}/{len(payload_part)}")
+            self.send_header("Content-Length", str(len(rest)))
+            self.end_headers()
+            self.wfile.write(rest)
+
+    server = HTTPServer(("127.0.0.1", 0), CrashResumeHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        tgt1 = parse_single_link("https://drive.google.com/drive/folders/1CrashFolderId000000000001")
+        tgt2 = parse_single_link("https://drive.google.com/drive/folders/1PausedFolderId00000000002")
+        assert tgt1 is not None and tgt2 is not None
+
+        mgr1 = DownloadManager(
+            auth=DriveAuthManager(),
+            on_event=lambda *_: None,
+            get_api_key=lambda: "fake-key",
+            history_path=hist_file,
+        )
+
+        t_done = FileTask(
+            file_id="f_done",
+            name="done.bin",
+            mime_type="application/octet-stream",
+            size=len(payload_done),
+            local_dir=out_dir,
+            local_path=out_dir / "done.bin",
+            md5_checksum=hashlib.md5(payload_done).hexdigest(),
+            reported_bytes=len(payload_done),
+            status="done",
+        )
+        t_almost = FileTask(
+            file_id="f_almost",
+            name="almost.bin",
+            mime_type="application/octet-stream",
+            size=len(payload_almost),
+            local_dir=out_dir,
+            local_path=out_dir / "almost.bin",
+            md5_checksum=hashlib.md5(payload_almost).hexdigest(),
+            reported_bytes=len(payload_almost) - 10,
+            status="downloading",
+        )
+        t_part = FileTask(
+            file_id="f_part",
+            name="partial.bin",
+            mime_type="application/octet-stream",
+            size=len(payload_part),
+            local_dir=out_dir,
+            local_path=out_dir / "partial.bin",
+            md5_checksum=hashlib.md5(payload_part).hexdigest(),
+            reported_bytes=half,
+            status="downloading",
+        )
+
+        crash_job = DownloadJob(
+            job_id="dl_crash_1",
+            target=tgt1,
+            dest_root=str(out_dir),
+            duplicate_mode="rename",
+            status="downloading",
+            title="Crash Job",
+            output_path=str(out_dir),
+            total_files=3,
+            completed_files=1,
+            total_bytes=len(payload_done) + len(payload_almost) + len(payload_part),
+            downloaded_bytes=len(payload_done) + len(payload_almost) + half,
+            selected_ids={"f_done", "f_almost", "f_part"},
+            tasks=[t_done, t_almost, t_part],
+        )
+        manual_paused_job = DownloadJob(
+            job_id="dl_manual_2",
+            target=tgt2,
+            dest_root=str(out_dir),
+            status="paused",
+            title="Manual Pause Job",
+            output_path=str(out_dir),
+        )
+        with mgr1._lock:
+            mgr1._jobs["dl_crash_1"] = crash_job
+            mgr1._jobs["dl_manual_2"] = manual_paused_job
+            mgr1._job_order = ["dl_crash_1", "dl_manual_2"]
+        mgr1.flush_history()
+        assert hist_file.exists()
+        assert not hist_file.with_suffix(".json.tmp").exists()
+
+        # Simulate fresh app startup after unexpected power outage
+        done_ev = threading.Event()
+
+        def on_ev(name: str, payload: dict):
+            if name == "queue_idle":
+                done_ev.set()
+
+        mgr2 = DownloadManager(
+            auth=DriveAuthManager(),
+            on_event=on_ev,
+            get_api_key=lambda: "fake-key",
+            history_path=hist_file,
+        )
+        restored = mgr2._jobs.get("dl_crash_1")
+        restored_manual = mgr2._jobs.get("dl_manual_2")
+        assert restored is not None and restored_manual is not None
+        assert restored.status == "paused"
+        assert restored.pause_event.is_set()
+        assert restored.interrupted_by_shutdown is True
+        assert restored.selected_ids == {"f_done", "f_almost", "f_part"}
+        assert len(restored.tasks) == 3
+        assert restored_manual.interrupted_by_shutdown is False
+
+        # Only power-interrupted jobs are returned for auto-resume (manual pause stays paused)
+        interrupted_ids = mgr2.get_interrupted_job_ids()
+        assert interrupted_ids == ["dl_crash_1"]
+        assert mgr2.get_interrupted_job_ids() == []
+
+        # Must NOT re-scan Drive when resuming restored FileTasks
+        monkeypatch.setattr(
+            mgr2,
+            "_scan_via_api",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should not re-scan")),
+        )
+        monkeypatch.setattr(
+            mgr2,
+            "_scan_via_public",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should not re-scan")),
+        )
+        monkeypatch.setattr(
+            mgr2,
+            "_build_api_download_request",
+            lambda task, token, api_key, acknowledge_abuse=False: (
+                f"http://127.0.0.1:{port}/files/{task.file_id}",
+                {},
+                {},
+            ),
+        )
+
+        assert mgr2.resume_job("dl_crash_1") is True
+        assert done_ev.wait(timeout=5.0)
+
+        assert restored.status == "done"
+        assert restored.completed_files == 3
+        assert restored.duplicate_files == 0
+        assert restored.downloaded_bytes == restored.total_bytes
+        assert state["requested_ids"] == ["f_part"]
+        assert state["resumed_start"] == half
+        assert (out_dir / "partial.bin").read_bytes() == payload_part
+        assert not (out_dir / "done (1).bin").exists()
+        assert not (out_dir / "almost (1).bin").exists()
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "DriveFlow"
-APP_VERSION = "2.6.8"
+APP_VERSION = "2.6.9"
 
 SPEED_WORKERS = {
     "auto": 6,
@@ -122,6 +122,7 @@ def load_settings() -> dict[str, Any]:
         "notify_on_done": True,
         "minimize_to_tray": True,
         "auto_start_minimized": True,
+        "auto_resume_on_startup": True,
         "auto_shutdown_mode": "off",  # "off" | "sleep" | "shutdown"
         "window_width": 1160,
         "window_height": 800,
@@ -150,10 +151,14 @@ def load_settings() -> dict[str, Any]:
 
 
 def save_settings(settings: dict[str, Any]) -> None:
-    """Persist settings to disk."""
+    """Persist settings to disk atomically so power loss cannot corrupt JSON."""
     cfg_file = get_config_dir() / "settings.json"
-    with cfg_file.open("w", encoding="utf-8") as f:
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = cfg_file.with_suffix(".json.tmp")
+    with tmp_file.open("w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2, ensure_ascii=False)
+        f.flush()
+    os.replace(tmp_file, cfg_file)
 
 
 def estimate_eta_seconds(

@@ -917,6 +917,7 @@ async function init() {
   $("reservePctInput").value =
     currentSettings.reserve_bandwidth_pct !== undefined ? currentSettings.reserve_bandwidth_pct : 20;
   $("autostartCheck").checked = currentSettings.auto_start_minimized !== false;
+  $("autoResumeCheck").checked = currentSettings.auto_resume_on_startup !== false;
   $("minimizeTrayCheck").checked = currentSettings.minimize_to_tray !== false;
   $("exportDocsCheck").checked = currentSettings.export_google_docs !== false;
   $("verifyMd5Check").checked = currentSettings.verify_md5 !== false;
@@ -1138,6 +1139,7 @@ $("saveSettingsBtn").addEventListener("click", async () => {
   currentSettings.max_speed_mbps = Number($("maxSpeedInput").value || 0);
   currentSettings.reserve_bandwidth_pct = Number($("reservePctInput").value || 20);
   currentSettings.auto_start_minimized = $("autostartCheck").checked;
+  currentSettings.auto_resume_on_startup = $("autoResumeCheck").checked;
   currentSettings.minimize_to_tray = $("minimizeTrayCheck").checked;
   currentSettings.export_google_docs = $("exportDocsCheck").checked;
   currentSettings.verify_md5 = $("verifyMd5Check").checked;

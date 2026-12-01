@@ -119,6 +119,21 @@ class AppBridge:
         info["has_credentials"] = self._auth.has_client_secret()
         return info
 
+    def resume_interrupted_jobs(self) -> dict[str, int]:
+        """Auto-resume download and upload jobs interrupted by unexpected shutdown or power loss."""
+        if not self._settings.get("auto_resume_on_startup", True):
+            return {"resumed_downloads": 0, "resumed_uploads": 0}
+        resumed_dl = 0
+        for jid in self._manager.get_interrupted_job_ids():
+            if self._manager.resume_job(jid):
+                resumed_dl += 1
+        resumed_up = 0
+        if self._auth.is_connected():
+            for jid in self._uploader.get_interrupted_job_ids():
+                if self._uploader.resume_job(jid):
+                    resumed_up += 1
+        return {"resumed_downloads": resumed_dl, "resumed_uploads": resumed_up}
+
     def get_initial_state(self) -> dict[str, Any]:
         guide_file = self._project_root / "assets" / "huong_dan_dang_nhap.png"
         return {
@@ -769,6 +784,7 @@ class AppBridge:
                     "update_progress",
                     {"stage": "installing", "percent": 100, "version": version},
                 )
+                self._manager.flush_history()
                 self._uploader.flush_history()
                 self._save_window_geometry()
                 self._close_instance_socket()
@@ -970,6 +986,8 @@ def _setup_tray(bridge: AppBridge, window: webview.Window) -> pystray.Icon | Non
 
         def on_quit(icon, item) -> None:
             bridge._force_quit = True
+            bridge._manager.flush_history()
+            bridge._uploader.flush_history()
             icon.stop()
             window.destroy()
 
@@ -1067,6 +1085,7 @@ def main() -> None:
     bridge._set_window(window)
 
     def on_closing() -> bool:
+        bridge._manager.flush_history()
         bridge._uploader.flush_history()
         bridge._save_window_geometry()
         if (
@@ -1132,6 +1151,16 @@ def main() -> None:
                     time.sleep(5)
 
         threading.Thread(target=_bg_update_loop, daemon=True).start()
+
+        def _auto_resume_once() -> None:
+            time.sleep(1.5)
+            if not bridge._force_quit:
+                try:
+                    bridge.resume_interrupted_jobs()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_auto_resume_once, daemon=True).start()
 
     def on_shown() -> None:
         bridge.check_updates_quiet()

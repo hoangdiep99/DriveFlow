@@ -99,6 +99,44 @@ class FileTask:
     status: str = "pending"  # pending | downloading | done | skipped | error | paused | cancelled
     error_message: str = ""
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "file_id": self.file_id,
+            "name": self.name,
+            "mime_type": self.mime_type,
+            "size": self.size,
+            "local_dir": str(self.local_dir),
+            "relative_path": self.relative_path,
+            "md5_checksum": self.md5_checksum,
+            "export_mime": self.export_mime,
+            "export_ext": self.export_ext,
+            "local_path": str(self.local_path) if self.local_path else "",
+            "is_duplicate_renamed": self.is_duplicate_renamed,
+            "reported_bytes": self.reported_bytes,
+            "status": self.status,
+            "error_message": self.error_message,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "FileTask":
+        raw_local_path = data.get("local_path") or ""
+        return cls(
+            file_id=str(data.get("file_id") or ""),
+            name=str(data.get("name") or ""),
+            mime_type=str(data.get("mime_type") or ""),
+            size=int(data.get("size") or 0),
+            local_dir=Path(data.get("local_dir") or "."),
+            relative_path=str(data.get("relative_path") or ""),
+            md5_checksum=str(data.get("md5_checksum") or ""),
+            export_mime=data.get("export_mime"),
+            export_ext=str(data.get("export_ext") or ""),
+            local_path=Path(raw_local_path) if raw_local_path else None,
+            is_duplicate_renamed=bool(data.get("is_duplicate_renamed", False)),
+            reported_bytes=max(0, int(data.get("reported_bytes") or 0)),
+            status=str(data.get("status") or "pending"),
+            error_message=str(data.get("error_message") or ""),
+        )
+
 
 @dataclass
 class DownloadJob:
@@ -126,6 +164,7 @@ class DownloadJob:
     error_message: str = ""
     created_at: float = field(default_factory=time.time)
     selected_ids: Optional[set[str]] = None
+    interrupted_by_shutdown: bool = field(default=False, repr=False)
     tasks: list[FileTask] = field(default_factory=list, repr=False)
     failed_tasks: list[FileTask] = field(default_factory=list, repr=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -165,6 +204,16 @@ class DownloadJob:
             "export_google_docs": self.export_google_docs,
             "verify_md5": self.verify_md5,
         }
+
+    def to_history_dict(self) -> dict[str, Any]:
+        """Serialize job plus resumable per-file tasks and selection while unfinished."""
+        d = self.to_dict()
+        if self.status in ("queued", "scanning", "downloading", "paused", "error"):
+            if self.selected_ids is not None:
+                d["selected_ids"] = sorted(self.selected_ids)
+            if self.tasks:
+                d["tasks"] = [t.to_dict() for t in self.tasks]
+        return d
 
 
 def resolve_unique_path(
@@ -238,6 +287,7 @@ class DownloadManager:
         max_speed_mbps: float = 0.0,
         custom_workers: int = 6,
         reserve_bandwidth_pct: int = 20,
+        history_path: Optional[Path] = None,
     ) -> None:
         self.auth = auth
         self.on_event = on_event
@@ -246,7 +296,9 @@ class DownloadManager:
         self.reserve_bandwidth_pct = max(0, min(60, reserve_bandwidth_pct))
         self._user_max_mbps = float(max_speed_mbps or 0)
         self.limiter = BandwidthLimiter(max_bytes_per_sec=self._user_max_mbps * 1024 * 1024)
-        self._history_path = get_config_dir() / "history.json"
+        self._history_path = history_path or (get_config_dir() / "history.json")
+        self._history_lock = threading.Lock()
+        self._last_history_save = 0.0
         self._log_path = get_config_dir() / "app.log"
         self._log_lock = threading.Lock()
         self._log_write_count = 0
@@ -359,19 +411,31 @@ class DownloadManager:
         )
         Path(dest_path).write_text(text, encoding="utf-8")
 
-    def _save_history(self) -> None:
-        try:
-            with self._lock:
-                data = [
-                    self._jobs[jid].to_dict()
-                    for jid in self._job_order[:100]
-                    if jid in self._jobs
-                ]
-            self._history_path.write_text(
-                json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
-        except Exception:
-            pass
+    def _save_history(self, force: bool = True) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_history_save) < 1.5:
+            return
+        with self._history_lock:
+            if not force and (now - self._last_history_save) < 1.5:
+                return
+            try:
+                with self._lock:
+                    data = [
+                        self._jobs[jid].to_history_dict()
+                        for jid in self._job_order[:100]
+                        if jid in self._jobs
+                    ]
+                self._history_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._history_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, self._history_path)
+                self._last_history_save = time.monotonic()
+            except Exception:
+                pass
+
+    def flush_history(self) -> None:
+        """Persist current download queue state atomically right away."""
+        self._save_history(force=True)
 
     def _load_history(self) -> None:
         if not self._history_path.exists():
@@ -381,12 +445,28 @@ class DownloadManager:
             if not isinstance(items, list):
                 return
             for item in items:
+                if not isinstance(item, dict):
+                    continue
                 target = parse_single_link(item.get("url") or item.get("item_id", ""))
                 if not target:
                     continue
-                status = item.get("status", "done")
-                if status in ("queued", "scanning", "downloading"):
-                    status = "paused"
+                raw_status = item.get("status", "done")
+                interrupted = raw_status in ("queued", "scanning", "downloading")
+                status = "paused" if interrupted else raw_status
+
+                raw_selected = item.get("selected_ids")
+                selected_ids = (
+                    {str(x) for x in raw_selected if x}
+                    if isinstance(raw_selected, list)
+                    else None
+                )
+                raw_tasks = item.get("tasks") or []
+                tasks = [FileTask.from_dict(t) for t in raw_tasks if isinstance(t, dict)]
+                if interrupted:
+                    for t in tasks:
+                        if t.status in ("pending", "downloading"):
+                            t.status = "paused"
+
                 jid = item.get("job_id") or uuid.uuid4().hex[:10]
                 job = DownloadJob(
                     job_id=jid,
@@ -408,17 +488,34 @@ class DownloadManager:
                     downloaded_bytes=int(item.get("downloaded_bytes", 0)),
                     elapsed_sec=float(item.get("elapsed_sec", 0.0)),
                     error_message=item.get("error_message", ""),
+                    selected_ids=selected_ids,
+                    interrupted_by_shutdown=interrupted,
+                    tasks=tasks,
+                    failed_tasks=[t for t in tasks if t.status == "error"],
                 )
+                if job.status == "paused":
+                    job.pause_event.set()
                 self._jobs[jid] = job
                 self._job_order.append(jid)
         except Exception:
             pass
 
-    def _emit_jobs(self) -> None:
+    def get_interrupted_job_ids(self) -> list[str]:
+        """Return and consume IDs of download jobs interrupted by unexpected shutdown/power loss."""
+        with self._lock:
+            out: list[str] = []
+            for jid in reversed(self._job_order):
+                job = self._jobs.get(jid)
+                if job and job.interrupted_by_shutdown and job.status == "paused":
+                    job.interrupted_by_shutdown = False
+                    out.append(jid)
+            return out
+
+    def _emit_jobs(self, force_save: bool = True) -> None:
         with self._lock:
             payload = [self._jobs[jid].to_dict() for jid in self._job_order if jid in self._jobs]
         self.on_event("jobs", payload)
-        self._save_history()
+        self._save_history(force=force_save)
 
     def _get_http_session(self) -> requests.Session:
         sess = getattr(self._thread_local, "session", None)
@@ -567,6 +664,7 @@ class DownloadManager:
             job = self._jobs.get(job_id)
             if not job:
                 return False
+            was_paused = job.status == "paused"
             job.cancel_event.set()
             if job.status in ("queued", "scanning", "downloading", "paused"):
                 job.status = "cancelled"
@@ -575,6 +673,11 @@ class DownloadManager:
                 for t in job.tasks:
                     if t.status in ("pending", "downloading", "paused"):
                         t.status = "cancelled"
+                        if was_paused and t.local_path is not None:
+                            part_path = t.local_path.with_name(t.local_path.name + ".part")
+                            part_path.unlink(missing_ok=True)
+                            part_path.with_name(part_path.name + ".meta").unlink(missing_ok=True)
+                            part_path.with_name(part_path.name + ".meta.tmp").unlink(missing_ok=True)
                 self._log("warn", f"Huỷ tức thì: {job.title or job.target.item_id}")
         self._emit_jobs()
         return True
@@ -742,8 +845,74 @@ class DownloadManager:
             for t in final_tasks:
                 t.status = "pending"
                 t.error_message = ""
+                t.reported_bytes = 0
             job.failed_tasks = []
             job.failed_files = 0
+        elif not retry_only and job.tasks:
+            # Resuming an interrupted or paused job with previously scanned FileTasks:
+            # skip re-scanning and avoid renaming already-finished files to "... (1)".
+            final_tasks = []
+            for t in job.tasks:
+                t.local_dir.mkdir(parents=True, exist_ok=True)
+                if t.local_path is None:
+                    fname = sanitize_filename(t.name)
+                    if t.export_ext and not fname.lower().endswith(t.export_ext):
+                        fname += t.export_ext
+                    t.local_path = t.local_dir / fname
+
+                if t.status in ("done", "skipped"):
+                    if t.status == "skipped" or t.local_path.exists():
+                        continue
+                    t.status = "pending"
+                    t.reported_bytes = 0
+                    t.error_message = ""
+                    final_tasks.append(t)
+                    continue
+
+                part_path = t.local_path.with_name(t.local_path.name + ".part")
+                if (
+                    t.local_path.exists()
+                    and not part_path.exists()
+                    and t.size > 0
+                    and t.local_path.stat().st_size == t.size
+                    and (
+                        not (job.verify_md5 and t.md5_checksum)
+                        or compute_file_md5(t.local_path) == t.md5_checksum
+                    )
+                ):
+                    t.status = "done"
+                    t.reported_bytes = t.size
+                    t.error_message = ""
+                    continue
+
+                t.status = "pending"
+                t.error_message = ""
+                t.reported_bytes = 0
+                final_tasks.append(t)
+
+            done_tasks = [t for t in job.tasks if t.status == "done"]
+            skipped_tasks = [t for t in job.tasks if t.status == "skipped"]
+            job.total_files = len(job.tasks)
+            job.completed_files = len(done_tasks)
+            job.skipped_files = len(skipped_tasks)
+            job.failed_files = 0
+            job.failed_tasks = []
+            job.duplicate_files = sum(1 for t in job.tasks if t.is_duplicate_renamed)
+            job.total_bytes = sum(t.size for t in job.tasks if t.size > 0)
+            job.downloaded_bytes = sum(
+                (t.size if t.size > 0 else t.reported_bytes)
+                for t in (done_tasks + skipped_tasks)
+            )
+
+            if not final_tasks:
+                job.status = "done"
+                job.elapsed_sec = time.time() - start_time
+                self._log(
+                    "success",
+                    f"Hoàn tất '{job.title}': {job.completed_files + job.skipped_files}/{job.total_files} file.",
+                )
+                self._emit_jobs()
+                return
         else:
             job.status = "scanning"
             self._emit_jobs()
@@ -895,7 +1064,7 @@ class DownloadManager:
                 job.elapsed_sec = prev_elapsed + (now - start_time)
                 if now - last_emit[0] >= 0.2:
                     last_emit[0] = now
-                    self._emit_jobs()
+                    self._emit_jobs(force_save=False)
 
         total_tasks = len(final_tasks)
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -933,6 +1102,7 @@ class DownloadManager:
                             if err:
                                 self._log("error", err)
                     job.elapsed_sec = prev_elapsed + (time.time() - start_time)
+                self._save_history(force=False)
 
         job.speed_bps = 0.0
         job.eta_sec = 0.0

@@ -240,6 +240,7 @@
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
       gap: 16px;
+      align-items: start;
     }
 
     .dl-card {
@@ -316,6 +317,52 @@
       background: var(--grad);
       border: none;
       color: #fff;
+    }
+
+    .dl-portable-box {
+      margin-top: 2px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(56, 189, 248, 0.06);
+      border: 1px dashed rgba(125, 211, 252, 0.3);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .dl-portable-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .dl-portable-meta .dl-file {
+      font-size: 12px;
+    }
+
+    .dl-btn-secondary {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      text-align: center;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.13);
+      border: 1px solid rgba(125, 211, 252, 0.38);
+      color: #e0f2fe;
+      font-weight: 700;
+      font-size: 13px;
+      transition: background 0.15s, border-color 0.15s, transform 0.15s;
+    }
+
+    .dl-btn-secondary:hover {
+      background: rgba(56, 189, 248, 0.24);
+      border-color: rgba(125, 211, 252, 0.68);
+      transform: translateY(-1px);
     }
 
     .dl-btn:hover { background: rgba(255, 255, 255, 0.14); }
@@ -680,9 +727,15 @@
           <a class="dl-btn" id="linkWin" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow-Setup.exe">
             ⬇️ Tải bộ cài Windows
           </a>
-          <a id="linkWinPortable" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow.exe" style="text-align:center;font-size:12px;color:var(--muted);margin-top:-4px;">
-            Hoặc tải bản Portable chạy ngay (DriveFlow.exe)
-          </a>
+          <div class="dl-portable-box">
+            <div class="dl-portable-meta">
+              <span class="dl-file">DriveFlow.exe</span>
+              <span id="sizeWinPortable">41.8 MB · Không cần cài</span>
+            </div>
+            <a class="dl-btn-secondary" id="linkWinPortable" href="https://driveflow-counter.diephoang1295-801.workers.dev/dl/DriveFlow.exe">
+              ⚡ Tải bản chạy ngay (không cần cài)
+            </a>
+          </div>
         </div>
 
         <div class="dl-card" id="cardMacArm">
@@ -789,7 +842,7 @@
         <div class="usage-card">
           <h3>1️⃣ Cài đặt &amp; Khởi động</h3>
           <ul class="usage-list">
-            <li><strong>Windows:</strong> Chạy <code>DriveFlow-Setup.exe</code> → <strong>Next → Install</strong>. Tự tạo icon ngoài màn hình nền và chạy ẩn gọn dưới khay hệ thống khi mở máy.</li>
+            <li><strong>Windows:</strong> Chạy <code>DriveFlow-Setup.exe</code> → <strong>Next → Install</strong> (hoặc mở thẳng file Portable <code>DriveFlow.exe</code> nếu muốn chạy ngay không cần cài đặt).</li>
             <li><strong>macOS:</strong> Mở file <code>.dmg</code> đúng chip (M1–M4 chọn <code>arm64</code>, máy cũ chọn <code>x86_64</code>) rồi kéo <strong>DriveFlow</strong> vào <strong>Applications</strong>.</li>
             <li><strong>Cập nhật 1 chạm (Win):</strong> Khi có bản mới, bấm <strong>⚡ Cập nhật ngay</strong> trên thanh thông báo — app tự tải, đóng bản cũ, cài đặt và mở lại.</li>
           </ul>
@@ -951,6 +1004,8 @@
         }
         if (winPort && document.getElementById("linkWinPortable")) {
           document.getElementById("linkWinPortable").href = `${COUNTER_BASE}/dl/DriveFlow.exe?v=${encodeURIComponent(tag)}`;
+          const portSizeEl = document.getElementById("sizeWinPortable");
+          if (portSizeEl) portSizeEl.textContent = `${fmtMB(winPort.size)} · Không cần cài`;
         }
         if (assetMap["DriveFlow-macOS-arm64.dmg"]) {
           const a = assetMap["DriveFlow-macOS-arm64.dmg"];

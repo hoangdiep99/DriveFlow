@@ -1666,3 +1666,31 @@ def test_upload_check_conflicts_and_skip_all_mode(tmp_path: Path, monkeypatch):
     assert status == "skipped" and err == ""
     assert t_diff.completed is True
     assert t_diff.status == "skipped"
+
+
+def test_explorer_download_items_parses_multiple_ids(tmp_path, monkeypatch):
+    from main import AppBridge
+
+    captured = {}
+
+    class DummyMgr:
+        def enqueue(self, **kwargs):
+            captured.update(kwargs)
+
+        def register_window_callback(self, cb):
+            pass
+
+    bridge = AppBridge.__new__(AppBridge)
+    bridge._settings = {"download_dir": str(tmp_path)}
+    bridge._manager = DummyMgr()
+
+    empty_res = bridge.explorer_download_items(["", "   "])
+    assert empty_res["ok"] is False
+
+    res = bridge.explorer_download_items(["1AbCdEfGhIjKlMnOpQrStUvWx", "2ZyXwVuTsRqPoNmLkJiHgFeDc"])
+    assert res == {"ok": True, "count": 2}
+    assert [t.item_id for t in captured["targets"]] == [
+        "1AbCdEfGhIjKlMnOpQrStUvWx",
+        "2ZyXwVuTsRqPoNmLkJiHgFeDc",
+    ]
+

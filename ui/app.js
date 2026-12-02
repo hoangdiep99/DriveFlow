@@ -34,6 +34,10 @@ let expViewMode = "md";
 let expSortBy = "name";
 let expSortDir = "asc";
 let expSelectedIds = new Set();
+let expSelectionAnchorId = null;
+let expSelectionFocusId = null;
+let expFreeBytesText = "";
+let expJustFinishedMarquee = false;
 let expClipboard = { mode: null, ids: [] };
 let lastAuthEmail = "";
 let lastUploadDoneCount = 0;
@@ -1210,10 +1214,12 @@ async function initExplorerTreeAndQuota() {
       renderBreadcrumbs();
     }
     const freeStr = info.free_bytes ? `${(info.free_bytes / (1024 ** 3)).toFixed(2)} GB trống` : "Không giới hạn";
-    $("expQuotaText").textContent = `${expItemsCache.length} mục · ${freeStr}`;
+    expFreeBytesText = freeStr;
+    updateExplorerQuotaText();
   } else {
     treeRootName = "Drive của tôi";
     treeChildrenMap = {};
+    expFreeBytesText = "";
     $("expQuotaText").textContent = "Chưa kết nối Google Drive";
     $("explorerTree").innerHTML = `<div class="tree-loading">Kết nối Google Drive để xem cây thư mục.</div>`;
     return;
@@ -1426,13 +1432,41 @@ function appendExplorerBatch() {
   listEl.insertAdjacentHTML("beforeend", nextSlice.map(renderExplorerItemHtml).join(""));
 }
 
+function updateExplorerQuotaText() {
+  const el = $("expQuotaText");
+  if (!el) return;
+  const totalCount = expSortedCache.length || expItemsCache.length;
+  const parts = [`${totalCount} mục`];
+  if (expSelectedIds.size > 0) {
+    let selBytes = 0;
+    for (const id of expSelectedIds) {
+      const it = getItemById(id);
+      if (it && !it.is_folder && it.size) selBytes += Number(it.size) || 0;
+    }
+    const sizeNote = selBytes > 0 ? ` (${formatBytes(selBytes)})` : "";
+    parts.push(`Đã chọn ${expSelectedIds.size} mục${sizeNote}`);
+  }
+  if (expFreeBytesText) {
+    parts.push(expFreeBytesText);
+  } else {
+    const curQuota = el.textContent || "";
+    if (curQuota.includes("Chưa kết nối")) {
+      el.textContent = "Chưa kết nối Google Drive";
+      return;
+    }
+  }
+  el.textContent = parts.join(" · ");
+}
+
 function syncExplorerSelectionClasses() {
   const cutSet = expClipboard.mode === "cut" ? new Set(expClipboard.ids) : null;
   document.querySelectorAll("#explorerList .exp-item").forEach((el) => {
     const id = el.dataset.id;
     el.classList.toggle("selected", expSelectedIds.has(id));
+    el.classList.toggle("focused", id === expSelectionFocusId);
     el.classList.toggle("cut", Boolean(cutSet && cutSet.has(id)));
   });
+  updateExplorerQuotaText();
 }
 
 function renderExplorerItems() {
@@ -1440,12 +1474,7 @@ function renderExplorerItems() {
   listEl.className = `explorer-content view-${expViewMode}`;
   expSortedCache = getSortedItems();
   expRenderedCount = 0;
-
-  const curQuota = $("expQuotaText").textContent;
-  if (curQuota.includes("·")) {
-    const rightPart = curQuota.split("·").slice(1).join("·");
-    $("expQuotaText").textContent = `${expSortedCache.length} mục ·${rightPart}`;
-  }
+  updateExplorerQuotaText();
 
   if (!expSortedCache.length) {
     const emptyMsg = expSearchMode
@@ -1495,18 +1524,57 @@ $("explorerList").addEventListener("scroll", () => {
   }
 });
 
+function selectExplorerRange(fromId, toId, additive = false) {
+  const endIdx = expSortedCache.findIndex((x) => x.id === toId);
+  if (endIdx < 0) return;
+  let startIdx = fromId ? expSortedCache.findIndex((x) => x.id === fromId) : -1;
+  if (startIdx < 0) {
+    startIdx = endIdx;
+    expSelectionAnchorId = toId;
+  }
+  const lo = Math.min(startIdx, endIdx);
+  const hi = Math.max(startIdx, endIdx);
+  if (!additive) expSelectedIds.clear();
+  for (let i = lo; i <= hi; i++) {
+    expSelectedIds.add(expSortedCache[i].id);
+  }
+  expSelectionFocusId = toId;
+}
+
+function getExplorerGridColumns() {
+  const items = document.querySelectorAll("#explorerList .exp-item");
+  if (items.length < 2) return 1;
+  const firstTop = Math.round(items[0].getBoundingClientRect().top);
+  let cols = 0;
+  for (const it of items) {
+    if (Math.abs(Math.round(it.getBoundingClientRect().top) - firstTop) <= 6) {
+      cols++;
+    } else {
+      break;
+    }
+  }
+  return Math.max(1, cols);
+}
+
 $("explorerList").addEventListener("click", (e) => {
   const el = e.target.closest(".exp-item");
   if (!el) return;
   e.stopPropagation();
   hideContextMenu();
   const id = el.dataset.id;
-  if (e.ctrlKey || e.metaKey) {
+  const ctrl = e.ctrlKey || e.metaKey;
+  if (e.shiftKey) {
+    selectExplorerRange(expSelectionAnchorId, id, ctrl);
+  } else if (ctrl) {
     if (expSelectedIds.has(id)) expSelectedIds.delete(id);
     else expSelectedIds.add(id);
+    expSelectionAnchorId = id;
+    expSelectionFocusId = id;
   } else {
     expSelectedIds.clear();
     expSelectedIds.add(id);
+    expSelectionAnchorId = id;
+    expSelectionFocusId = id;
   }
   syncExplorerSelectionClasses();
 });
@@ -1527,6 +1595,8 @@ $("explorerList").addEventListener("contextmenu", (e) => {
   if (!expSelectedIds.has(id)) {
     expSelectedIds.clear();
     expSelectedIds.add(id);
+    expSelectionAnchorId = id;
+    expSelectionFocusId = id;
     syncExplorerSelectionClasses();
   }
   showItemContextMenu(e.clientX, e.clientY, getItemById(id));
@@ -1552,11 +1622,13 @@ const MOD_KEY = IS_MAC ? "⌘" : "Ctrl+";
 function showItemContextMenu(x, y, item) {
   if (!item) return;
   const menu = $("expContextMenu");
+  const selectedCount = expSelectedIds.size > 0 ? expSelectedIds.size : 1;
+  const countSuffix = selectedCount > 1 ? ` (${selectedCount} mục)` : "";
   if (isExpTrashView) {
     menu.innerHTML = `
-      <button class="ctx-item" id="ctxRestore"><span>♻️ Khôi phục</span></button>
+      <button class="ctx-item" id="ctxRestore"><span>♻️ Khôi phục${countSuffix}</span></button>
       <div class="exp-menu-sep"></div>
-      <button class="ctx-item danger" id="ctxDeletePerm"><span>🔥 Xoá vĩnh viễn</span><span class="ctx-shortcut">Del</span></button>
+      <button class="ctx-item danger" id="ctxDeletePerm"><span>🔥 Xoá vĩnh viễn${countSuffix}</span><span class="ctx-shortcut">Del</span></button>
     `;
     positionContextMenu(menu, x, y);
     $("ctxRestore").onclick = () => { hideContextMenu(); restoreSelectedItems(item); };
@@ -1565,29 +1637,29 @@ function showItemContextMenu(x, y, item) {
   }
 
   const openLabel = item.is_folder ? "📂 Mở thư mục" : item.thumbnailLink ? "🖼 Xem ảnh thu nhỏ" : "📄 Mở";
-  const hasReveal = Boolean(item.parent_id && Array.isArray(item.breadcrumbs));
+  const hasReveal = selectedCount === 1 && Boolean(item.parent_id && Array.isArray(item.breadcrumbs));
   menu.innerHTML = `
-    <button class="ctx-item" id="ctxOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>` : ""}
     ${hasReveal ? `<button class="ctx-item" id="ctxRevealFolder"><span>📍 Mở thư mục chứa mục này</span></button>` : ""}
-    <button class="ctx-item" id="ctxShare"><span>🔗 Lấy link share</span></button>
-    <button class="ctx-item" id="ctxDownload"><span>↓ Tải về máy</span></button>
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxShare"><span>🔗 Lấy link share</span></button>` : ""}
+    <button class="ctx-item" id="ctxDownload"><span>↓ Tải về máy${countSuffix}</span></button>
     <div class="exp-menu-sep"></div>
-    <button class="ctx-item" id="ctxCopy"><span>📋 Sao chép</span><span class="ctx-shortcut">${MOD_KEY}C</span></button>
-    <button class="ctx-item" id="ctxCut"><span>✂ Cắt (Di chuyển)</span><span class="ctx-shortcut">${MOD_KEY}X</span></button>
-    <button class="ctx-item" id="ctxRename"><span>✎ Đổi tên</span><span class="ctx-shortcut">F2</span></button>
-    <button class="ctx-item danger" id="ctxTrash"><span>🗑 Xoá vào thùng rác</span><span class="ctx-shortcut">Del</span></button>
+    <button class="ctx-item" id="ctxCopy"><span>📋 Sao chép${countSuffix}</span><span class="ctx-shortcut">${MOD_KEY}C</span></button>
+    <button class="ctx-item" id="ctxCut"><span>✂ Cắt (Di chuyển)${countSuffix}</span><span class="ctx-shortcut">${MOD_KEY}X</span></button>
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxRename"><span>✎ Đổi tên</span><span class="ctx-shortcut">F2</span></button>` : ""}
+    <button class="ctx-item danger" id="ctxTrash"><span>🗑 Xoá vào thùng rác${countSuffix}</span><span class="ctx-shortcut">Del</span></button>
   `;
   positionContextMenu(menu, x, y);
 
-  $("ctxOpen").onclick = () => { hideContextMenu(); openItemAction(item); };
-  if (hasReveal) {
+  if ($("ctxOpen")) $("ctxOpen").onclick = () => { hideContextMenu(); openItemAction(item); };
+  if ($("ctxRevealFolder")) {
     $("ctxRevealFolder").onclick = () => { hideContextMenu(); revealItemInFolder(item); };
   }
-  $("ctxShare").onclick = () => { hideContextMenu(); window.shareExpItem(item.id, item.name); };
-  $("ctxDownload").onclick = () => { hideContextMenu(); window.downloadExpItem(item.id); };
+  if ($("ctxShare")) $("ctxShare").onclick = () => { hideContextMenu(); window.shareExpItem(item.id, item.name); };
+  $("ctxDownload").onclick = () => { hideContextMenu(); window.downloadSelectedExpItems(item); };
   $("ctxCopy").onclick = () => { hideContextMenu(); copySelected("copy"); };
   $("ctxCut").onclick = () => { hideContextMenu(); copySelected("cut"); };
-  $("ctxRename").onclick = () => { hideContextMenu(); window.renameExpItem(item.id, item.name); };
+  if ($("ctxRename")) $("ctxRename").onclick = () => { hideContextMenu(); window.renameExpItem(item.id, item.name); };
   $("ctxTrash").onclick = () => { hideContextMenu(); trashSelectedItems(item); };
 }
 
@@ -1756,8 +1828,81 @@ document.querySelectorAll("#expViewMenu .exp-menu-item").forEach((btn) => {
   });
 });
 
-$("expMainPane").addEventListener("click", () => {
+// Drag-to-select (marquee box) inside Explorer blank space
+$("explorerList").addEventListener("mousedown", (e) => {
+  if (e.button !== 0) return;
+  if (e.target.closest(".exp-item, .details-header, .empty-state")) return;
+  const listEl = $("explorerList");
+  const listRect = listEl.getBoundingClientRect();
+  if (e.clientX >= listRect.right - 14 || e.clientY >= listRect.bottom - 14) return;
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+  const initialSelected = additive ? new Set(expSelectedIds) : new Set();
+  let boxEl = null;
+  let moved = false;
+
+  const updateMarquee = (curX, curY) => {
+    const left = Math.max(listRect.left, Math.min(startX, curX));
+    const top = Math.max(listRect.top, Math.min(startY, curY));
+    const right = Math.min(listRect.right, Math.max(startX, curX));
+    const bottom = Math.min(listRect.bottom, Math.max(startY, curY));
+    if (boxEl) {
+      boxEl.style.left = `${left}px`;
+      boxEl.style.top = `${top}px`;
+      boxEl.style.width = `${Math.max(0, right - left)}px`;
+      boxEl.style.height = `${Math.max(0, bottom - top)}px`;
+    }
+    const nextSel = new Set(initialSelected);
+    let firstHit = null;
+    let lastHit = null;
+    listEl.querySelectorAll(".exp-item").forEach((itEl) => {
+      const r = itEl.getBoundingClientRect();
+      const overlaps = !(r.right < left || r.left > right || r.bottom < top || r.top > bottom);
+      if (overlaps) {
+        const itemId = itEl.dataset.id;
+        nextSel.add(itemId);
+        if (!firstHit) firstHit = itemId;
+        lastHit = itemId;
+      }
+    });
+    expSelectedIds = nextSel;
+    if (firstHit && !expSelectionAnchorId) expSelectionAnchorId = firstHit;
+    if (lastHit) expSelectionFocusId = lastHit;
+    syncExplorerSelectionClasses();
+  };
+
+  const onMove = (mv) => {
+    if (!moved && Math.hypot(mv.clientX - startX, mv.clientY - startY) < 6) return;
+    if (!moved) {
+      moved = true;
+      boxEl = document.createElement("div");
+      boxEl.className = "exp-marquee";
+      document.body.appendChild(boxEl);
+    }
+    updateMarquee(mv.clientX, mv.clientY);
+  };
+
+  const onUp = () => {
+    document.removeEventListener("mousemove", onMove);
+    document.removeEventListener("mouseup", onUp);
+    if (boxEl) boxEl.remove();
+    if (moved) {
+      expJustFinishedMarquee = true;
+      setTimeout(() => { expJustFinishedMarquee = false; }, 0);
+    }
+  };
+
+  document.addEventListener("mousemove", onMove);
+  document.addEventListener("mouseup", onUp);
+});
+
+$("expMainPane").addEventListener("click", (e) => {
+  if (expJustFinishedMarquee) return;
+  if (e.ctrlKey || e.metaKey || e.shiftKey) return;
   expSelectedIds.clear();
+  expSelectionAnchorId = null;
+  expSelectionFocusId = null;
   syncExplorerSelectionClasses();
 });
 
@@ -1805,11 +1950,48 @@ document.addEventListener("keydown", (e) => {
     pasteHere();
   } else if (ctrl && e.key.toLowerCase() === "a") {
     e.preventDefault();
-    expSelectedIds = new Set(expItemsCache.map((x) => x.id));
+    expSelectedIds = new Set(expSortedCache.map((x) => x.id));
+    expSelectionAnchorId = expSortedCache[0]?.id || null;
+    expSelectionFocusId = expSortedCache[expSortedCache.length - 1]?.id || null;
     syncExplorerSelectionClasses();
+  } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key) && expSortedCache.length > 0) {
+    e.preventDefault();
+    const curId = expSelectionFocusId || firstId || expSelectionAnchorId;
+    let idx = curId ? expSortedCache.findIndex((x) => x.id === curId) : -1;
+    const cols = getExplorerGridColumns();
+    if (idx < 0) {
+      idx = 0;
+    } else if (e.key === "ArrowLeft") {
+      idx = Math.max(0, idx - 1);
+    } else if (e.key === "ArrowRight") {
+      idx = Math.min(expSortedCache.length - 1, idx + 1);
+    } else if (e.key === "ArrowUp") {
+      idx = Math.max(0, idx - cols);
+    } else if (e.key === "ArrowDown") {
+      idx = Math.min(expSortedCache.length - 1, idx + cols);
+    }
+    while (idx >= expRenderedCount && expRenderedCount < expSortedCache.length) {
+      appendExplorerBatch();
+    }
+    const targetId = expSortedCache[idx]?.id;
+    if (!targetId) return;
+    if (e.shiftKey) {
+      if (!expSelectionAnchorId) expSelectionAnchorId = curId || targetId;
+      selectExplorerRange(expSelectionAnchorId, targetId, ctrl);
+    } else {
+      expSelectedIds.clear();
+      expSelectedIds.add(targetId);
+      expSelectionAnchorId = targetId;
+      expSelectionFocusId = targetId;
+    }
+    syncExplorerSelectionClasses();
+    const targetEl = document.querySelector(`#explorerList .exp-item[data-id="${targetId}"]`);
+    if (targetEl) targetEl.scrollIntoView({ block: "nearest" });
   } else if (e.key === "Escape") {
     expClipboard = { mode: null, ids: [] };
     expSelectedIds.clear();
+    expSelectionAnchorId = null;
+    expSelectionFocusId = null;
     hideContextMenu();
     syncExplorerSelectionClasses();
   } else if (e.key === "F2" && item) {
@@ -1908,6 +2090,8 @@ async function revealItemInFolder(it) {
   resetExplorerSearchState();
   await loadExplorer(targetFolderId, "");
   expSelectedIds = new Set([it.id]);
+  expSelectionAnchorId = it.id;
+  expSelectionFocusId = it.id;
   syncExplorerSelectionClasses();
   const row = document.querySelector(`#explorerList .exp-item[data-id="${it.id}"]`);
   if (row) row.scrollIntoView({ block: "center" });
@@ -2014,6 +2198,9 @@ window.jumpCrumb = (idx) => {
 };
 
 async function loadExplorer(folderId, search, opts = {}) {
+  expSelectedIds.clear();
+  expSelectionAnchorId = null;
+  expSelectionFocusId = null;
   renderBreadcrumbs();
   $("explorerList").innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách Google Drive...</div>`;
   const res = await window.pywebview.api.explorer_list(folderId, search || "");
@@ -2071,7 +2258,25 @@ window.shareExpItem = async (id, name) => {
 };
 
 window.downloadExpItem = async (id) => {
-  await window.pywebview.api.explorer_download_item(id);
+  const res = await window.pywebview.api.explorer_download_item(id);
+  if (res && !res.ok && res.error) {
+    alert(res.error);
+    return;
+  }
+  document.querySelector('.mode-tab[data-tab="download"]').click();
+};
+
+window.downloadSelectedExpItems = async (fallbackItem) => {
+  const ids = expSelectedIds.size > 0 ? Array.from(expSelectedIds) : fallbackItem ? [fallbackItem.id] : [];
+  if (!ids.length) return;
+  const api = window.pywebview.api;
+  const res = typeof api.explorer_download_items === "function"
+    ? await api.explorer_download_items(ids)
+    : await api.explorer_download_item(ids.join("\n"));
+  if (res && !res.ok && res.error) {
+    alert(res.error);
+    return;
+  }
   document.querySelector('.mode-tab[data-tab="download"]').click();
 };
 

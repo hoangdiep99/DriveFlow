@@ -715,6 +715,12 @@ class AppBridge:
     def explorer_download_item(self, item_id: str) -> dict[str, Any]:
         return self.add_links(item_id)
 
+    def explorer_download_items(self, item_ids: list[str]) -> dict[str, Any]:
+        cleaned = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
+        if not cleaned:
+            return {"ok": False, "error": "Chưa chọn mục nào để tải xuống."}
+        return self.add_links("\n".join(cleaned))
+
     def perform_update_check(
         self, prefer_r2_only: bool = False, notify_toast: bool = True
     ) -> dict[str, Any]:

@@ -1591,3 +1591,78 @@ def test_upload_job_files_status_and_fallback(tmp_path: Path):
     assert qres["counts"]["all"] == 1
     assert qres["counts"]["pending"] == 1
     assert qres["files"][0]["name"] == "img1.jpg"
+
+
+def test_upload_check_conflicts_and_skip_all_mode(tmp_path: Path, monkeypatch):
+    from core.drive_auth import DriveAuthManager
+    from core.uploader import UploadFileTask, UploadJob, UploadManager
+
+    album = tmp_path / "Album"
+    album.mkdir()
+    same_file = album / "same.jpg"
+    diff_file = album / "changed.jpg"
+    new_file = album / "brand_new.jpg"
+    same_data = b"SAME_CONTENT_123"
+    diff_data = b"NEW_CONTENT_123456"
+    same_file.write_bytes(same_data)
+    diff_file.write_bytes(diff_data)
+    new_file.write_bytes(b"NEW")
+
+    mgr = UploadManager(auth=DriveAuthManager(), on_event=lambda *_: None, history_path=tmp_path / "uh2.json")
+    monkeypatch.setattr(mgr.auth, "get_service", lambda: object())
+
+    def fake_list_entries(svc, folder_id):
+        if folder_id == "target_root":
+            return {}, {"Album": "drive_album_id"}
+        if folder_id == "drive_album_id":
+            return {
+                "same.jpg": {
+                    "id": "d1",
+                    "name": "same.jpg",
+                    "size": str(len(same_data)),
+                    "md5Checksum": hashlib.md5(same_data).hexdigest(),
+                },
+                "changed.jpg": {
+                    "id": "d2",
+                    "name": "changed.jpg",
+                    "size": "99",
+                    "md5Checksum": "0000",
+                },
+            }, {}
+        return {}, {}
+
+    monkeypatch.setattr(mgr, "_list_folder_entries", fake_list_entries)
+
+    res = mgr.check_conflicts([str(album)], "target_root")
+    assert res["ok"] is True
+    assert res["total_files"] == 3
+    assert res["conflict_count"] == 2
+    assert res["matched_folders"] == ["Album"]
+    by_name = {c["name"]: c for c in res["conflicts"]}
+    assert by_name["same.jpg"]["same_md5"] is True
+    assert by_name["changed.jpg"]["same_size"] is False
+
+    # skip_all skips existing conflicting files even when size/MD5 differ
+    skip_job = UploadJob(
+        job_id="up_skip_all",
+        local_paths=[str(diff_file)],
+        target_folder_id="drive_album_id",
+        target_folder_name="Album",
+        conflict_mode="skip_all",
+    )
+    t_diff = UploadFileTask(
+        local_path=diff_file,
+        name="changed.jpg",
+        size=len(diff_data),
+        drive_parent_id="drive_album_id",
+        relative_path="Album/changed.jpg",
+    )
+    status, err = mgr._upload_one(
+        skip_job,
+        t_diff,
+        {"changed.jpg": {"id": "d2", "size": "99", "md5Checksum": "0000"}},
+        lambda *a, **kw: None,
+    )
+    assert status == "skipped" and err == ""
+    assert t_diff.completed is True
+    assert t_diff.status == "skipped"

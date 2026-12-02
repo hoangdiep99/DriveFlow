@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "DriveFlow"
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 
 SPEED_WORKERS = {
     "auto": 6,
@@ -111,7 +111,8 @@ def load_settings() -> dict[str, Any]:
         "speed_mode": "auto",
         "custom_workers": 6,
         "upload_workers": 4,
-        "upload_conflict_mode": "skip_same",  # "skip_same" | "overwrite" | "keep_both"
+        "upload_conflict_mode": "ask",  # "ask" | "skip_same" | "skip_all" | "overwrite" | "keep_both"
+        "upload_conflict_ask_init": True,
         "api_key": "",
         "duplicate_mode": "rename",  # "rename" | "smart_sync" | "skip" | "overwrite"
         "export_google_docs": True,
@@ -142,7 +143,11 @@ def load_settings() -> dict[str, Any]:
             with cfg_file.open("r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
+                had_ask_init = bool(data.get("upload_conflict_ask_init"))
                 defaults.update(data)
+                if not had_ask_init and defaults.get("upload_conflict_mode") == "skip_same":
+                    defaults["upload_conflict_mode"] = "ask"
+                defaults["upload_conflict_ask_init"] = True
         except Exception:
             pass
     if not isinstance(defaults.get("recent_dirs"), list) or not defaults["recent_dirs"]:

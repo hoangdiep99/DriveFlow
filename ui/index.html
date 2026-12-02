@@ -21,7 +21,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>DriveFlow</h1>
-            <span class="version-badge" id="versionBadge">v2.7.0</span>
+            <span class="version-badge" id="versionBadge">v2.7.1</span>
           </div>
         </div>
       </div>
@@ -314,7 +314,7 @@
 
     <!-- Footer -->
     <footer class="footer" id="footerText">
-      DriveFlow v2.7.0 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
+      DriveFlow v2.7.1 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
     </footer>
   </div>
 
@@ -401,9 +401,11 @@
           <div>
             <div class="field-label">TRÙNG TÊN KHI TẢI LÊN</div>
             <select id="uploadConflictSelect" class="text-input">
-              <option value="skip_same">Bỏ qua nếu giống nhau (MD5)</option>
-              <option value="overwrite">Ghi đè bản mới</option>
-              <option value="keep_both">Giữ cả hai (tạo file mới)</option>
+              <option value="ask">Hỏi chọn (Ghi đè / Bỏ qua / Giữ cả hai) khi trùng tên</option>
+              <option value="skip_same">Tự động bỏ qua nếu giống nhau (MD5)</option>
+              <option value="skip_all">Tự động bỏ qua mọi file trùng tên</option>
+              <option value="overwrite">Tự động ghi đè bản mới</option>
+              <option value="keep_both">Tự động giữ cả hai (tạo file mới)</option>
             </select>
           </div>
         </div>
@@ -475,6 +477,34 @@
 
   <!-- Context Menu -->
   <div class="exp-context-menu hidden" id="expContextMenu"></div>
+
+  <!-- Upload Conflict Prompt Modal -->
+  <div class="modal-backdrop hidden" id="uploadConflictModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>⚠️ Phát hiện file trùng tên khi tải lên</h3>
+        <button class="icon-close" id="closeUpConflictBtn">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc" id="upConflictSummary">
+          Một số file trùng tên đã tồn tại trên Google Drive. Vui lòng chọn cách xử lý:
+        </p>
+        <div class="up-conflict-list" id="upConflictList"></div>
+        <label class="checkbox-label" style="margin-top:4px;">
+          <input type="checkbox" id="upConflictRememberCheck" />
+          <span>Ghi nhớ lựa chọn này cho các lần tải lên sau (đổi lại trong Tuỳ chọn)</span>
+        </label>
+      </div>
+      <div class="modal-footer up-conflict-footer">
+        <button class="btn-secondary" id="upConflictCancelBtn">Huỷ</button>
+        <div class="up-conflict-choices">
+          <button class="btn-secondary" id="upConflictSkipBtn" title="Giữ file cũ trên Drive, không tải lên các file trùng">⏭ Bỏ qua</button>
+          <button class="btn-secondary" id="upConflictKeepBtn" title="Tải lên thành file mới nằm cạnh file cũ">📄 Giữ cả hai</button>
+          <button class="btn-warn" id="upConflictOverwriteBtn" title="Thay nội dung file cũ trên Drive (giữ nguyên link share)">↻ Ghi đè</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Thumbnail Lightbox Modal -->
   <div class="modal-backdrop hidden" id="lightboxModal">

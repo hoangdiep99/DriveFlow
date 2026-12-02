@@ -325,6 +325,7 @@ class UploadFileTask:
     completed: bool = False
     status: str = "pending"  # pending | uploading | done | skipped | error | paused | cancelled
     error_message: str = ""
+    overwritten: bool = False
     live_offset: int = field(default=0, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -339,6 +340,7 @@ class UploadFileTask:
             "completed": self.completed,
             "status": self.status,
             "error_message": self.error_message,
+            "overwritten": self.overwritten,
         }
 
     @classmethod
@@ -357,6 +359,7 @@ class UploadFileTask:
             completed=completed,
             status=str(raw.get("status") or default_st),
             error_message=str(raw.get("error_message") or ""),
+            overwritten=bool(raw.get("overwritten", False)),
             live_offset=offset,
         )
 
@@ -832,6 +835,7 @@ class UploadManager:
                         "uploaded": max(0, up_b),
                         "status": st,
                         "error": t.error_message,
+                        "overwritten": bool(t.overwritten),
                         "local_path": str(t.local_path),
                     }
                 )
@@ -1005,6 +1009,145 @@ class UploadManager:
             if not page_token:
                 break
         return out
+
+    def _list_folder_entries(
+        self, svc: Any, folder_id: str
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+        """List non-trashed child files and folder IDs in one Drive folder."""
+        files_map: dict[str, dict[str, Any]] = {}
+        folders_map: dict[str, str] = {}
+        page_token: Optional[str] = None
+        while True:
+            resp = (
+                svc.files()
+                .list(
+                    q=f"'{folder_id}' in parents and trashed = false",
+                    fields="nextPageToken, files(id,name,mimeType,size,md5Checksum,modifiedTime)",
+                    pageSize=500,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                .execute()
+            )
+            for f in resp.get("files", []):
+                name = f.get("name") or ""
+                if not name:
+                    continue
+                if f.get("mimeType") == FOLDER_MIME:
+                    folders_map.setdefault(name, f["id"])
+                else:
+                    files_map.setdefault(name, f)
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return files_map, folders_map
+
+    def check_conflicts(self, local_paths: list[str], target_folder_id: str) -> dict[str, Any]:
+        """Pre-flight scan comparing local files/folders against existing Drive items for overwrite prompts."""
+        svc = self.auth.get_service()
+        if svc is None:
+            return {"ok": False, "error": "Chưa kết nối tài khoản Google Drive."}
+
+        total_files = 0
+        total_bytes = 0
+        conflict_count = 0
+        conflicts: list[dict[str, Any]] = []
+        matched_folders: list[str] = []
+
+        try:
+            root_files, root_folders = self._list_folder_entries(svc, target_folder_id or "root")
+            folder_entries_cache: dict[str, tuple[dict[str, dict[str, Any]], dict[str, str]]] = {}
+
+            def get_entries(fid: str) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+                if fid not in folder_entries_cache:
+                    folder_entries_cache[fid] = self._list_folder_entries(svc, fid)
+                return folder_entries_cache[fid]
+
+            def record_if_conflict(fpath: Path, rel: str, existing: Optional[dict[str, Any]]) -> None:
+                nonlocal conflict_count
+                if not existing:
+                    return
+                conflict_count += 1
+                if len(conflicts) >= 300:
+                    return
+                try:
+                    local_sz = fpath.stat().st_size
+                except OSError:
+                    local_sz = 0
+                remote_sz = int(existing.get("size") or 0)
+                remote_md5 = existing.get("md5Checksum") or ""
+                same_md5: Optional[bool] = None
+                if remote_md5 and local_sz == remote_sz and local_sz <= 128 * 1024 * 1024:
+                    try:
+                        same_md5 = compute_file_md5(fpath) == remote_md5
+                    except Exception:
+                        same_md5 = None
+                conflicts.append(
+                    {
+                        "name": fpath.name,
+                        "rel": rel.replace("\\", "/"),
+                        "local_size": local_sz,
+                        "remote_size": remote_sz,
+                        "same_size": local_sz == remote_sz,
+                        "same_md5": same_md5,
+                        "modified": existing.get("modifiedTime") or "",
+                    }
+                )
+
+            def walk_matching_dir(local_dir: Path, drive_folder_id: Optional[str], base_rel: str) -> None:
+                nonlocal total_files, total_bytes
+                cur_files: dict[str, dict[str, Any]] = {}
+                cur_folders: dict[str, str] = {}
+                if drive_folder_id:
+                    cur_files, cur_folders = get_entries(drive_folder_id)
+
+                try:
+                    entries = sorted(local_dir.iterdir(), key=lambda x: x.name.lower())
+                except OSError:
+                    return
+
+                for child in entries:
+                    child_rel = f"{base_rel}/{child.name}" if base_rel else child.name
+                    try:
+                        if child.is_file():
+                            total_files += 1
+                            total_bytes += child.stat().st_size
+                            if drive_folder_id:
+                                record_if_conflict(child, child_rel, cur_files.get(child.name))
+                        elif child.is_dir():
+                            sub_id = cur_folders.get(child.name) if drive_folder_id else None
+                            walk_matching_dir(child, sub_id, child_rel)
+                    except OSError:
+                        pass
+
+            for raw_p in local_paths:
+                p = Path(raw_p)
+                if not p.exists():
+                    continue
+                if p.is_file():
+                    total_files += 1
+                    try:
+                        total_bytes += p.stat().st_size
+                    except OSError:
+                        pass
+                    record_if_conflict(p, p.name, root_files.get(p.name))
+                elif p.is_dir():
+                    remote_sub_id = root_folders.get(p.name)
+                    if remote_sub_id:
+                        matched_folders.append(p.name)
+                    walk_matching_dir(p, remote_sub_id, p.name)
+
+            return {
+                "ok": True,
+                "total_files": total_files,
+                "total_bytes": total_bytes,
+                "conflict_count": conflict_count,
+                "matched_folders": matched_folders,
+                "conflicts": conflicts,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def _process_job(self, job: UploadJob) -> None:
         start_time = time.time()
@@ -1223,7 +1366,16 @@ class UploadManager:
             task.error_message = err
             return "error", err
         if existing:
-            if job.conflict_mode == "skip_same":
+            if job.conflict_mode == "skip_all":
+                delta = task.size - task.uploaded_offset
+                if delta:
+                    on_task_chunk(delta, counted_for_speed=False)
+                task.uploaded_offset = task.size
+                task.live_offset = task.size
+                task.completed = True
+                task.status = "skipped"
+                return "skipped", ""
+            elif job.conflict_mode == "skip_same":
                 if int(existing.get("size") or -1) == task.size:
                     remote_md5 = existing.get("md5Checksum")
                     if not remote_md5 or compute_file_md5(task.local_path) == remote_md5:
@@ -1330,6 +1482,7 @@ class UploadManager:
                     put_resp.raise_for_status()
                     task.completed = True
                     task.status = "done"
+                    task.overwritten = bool(overwrite_id)
                     return "ok", ""
 
                 with open(task.local_path, "rb") as f:
@@ -1387,6 +1540,7 @@ class UploadManager:
                             task.live_offset = task.size
                             task.completed = True
                             task.status = "done"
+                            task.overwritten = bool(overwrite_id)
                             consecutive_errors = 0
                             return "ok", ""
 
@@ -1426,6 +1580,7 @@ class UploadManager:
 
                 task.completed = True
                 task.status = "done"
+                task.overwritten = bool(overwrite_id)
                 task.live_offset = task.size
                 return "ok", ""
             except Exception as exc:

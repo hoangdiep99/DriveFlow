@@ -6,7 +6,7 @@ let currentSettings = {
   speed_mode: "auto",
   custom_workers: 6,
   upload_workers: 4,
-  upload_conflict_mode: "skip_same",
+  upload_conflict_mode: "ask",
   api_key: "",
   duplicate_mode: "rename",
   export_google_docs: true,
@@ -195,6 +195,8 @@ window.onBackendEvent = function (type, payload) {
     handleUpdateProgress(payload);
   } else if (type === "cleaner_state") {
     handleCleanerEvent(payload);
+  } else if (type === "upload_conflict_prompt") {
+    openUploadConflictModal(payload);
   }
 };
 
@@ -409,17 +411,17 @@ function renderJobs(jobs) {
       if (isRunning) {
         actions = `
           ${openFolderBtn}
-          <button class="btn-pause" onclick="event.stopPropagation(); pauseJob('${job.job_id}')">Tạm dừng</button>
-          <button class="btn-cancel" onclick="event.stopPropagation(); cancelJob('${job.job_id}')">Huỷ tức thì</button>
+          <button class="btn-pause" onclick="event.stopPropagation(); pauseJob('${job.job_id}')">⏸ Tạm dừng</button>
+          <button class="btn-cancel" onclick="event.stopPropagation(); cancelJob('${job.job_id}')">✕ Huỷ tức thì</button>
         `;
       } else if (isPaused) {
         actions = `
           ${openFolderBtn}
-          <button class="btn-resume" onclick="event.stopPropagation(); resumeJob('${job.job_id}')">Tiếp tục</button>
-          <button class="btn-cancel" onclick="event.stopPropagation(); cancelJob('${job.job_id}')">Huỷ</button>
+          <button class="btn-resume" onclick="event.stopPropagation(); resumeJob('${job.job_id}')">▶ Tiếp tục</button>
+          <button class="btn-cancel" onclick="event.stopPropagation(); cancelJob('${job.job_id}')">✕ Huỷ</button>
         `;
       } else {
-        const retryLabel = job.failed_files > 0 ? "Tải lại lỗi" : "Thử lại";
+        const retryLabel = job.failed_files > 0 ? "↻ Tải lại lỗi" : "↻ Thử lại";
         actions = `
           ${job.can_retry_failed ? `<button class="btn-resume" onclick="event.stopPropagation(); retryFailed('${job.job_id}')">${retryLabel}</button>` : ""}
           ${openFolderBtn}
@@ -491,11 +493,13 @@ function renderTransferDrawerContents(drawerId, stateMap, jobId, opts) {
 
   // Build drawer skeleton once so search input preserves focus while refreshing live progress
   if (!drawer.querySelector(".job-drawer-bar")) {
+    const extraBtn = opts.extraToolHtml ? opts.extraToolHtml(jobId) : "";
     drawer.innerHTML = `
       <div class="job-drawer-bar">
         <div class="job-drawer-filters"></div>
         <div class="job-drawer-tools">
           <input type="text" class="job-drawer-search" placeholder="Tìm file..." value="${escapeHtml(st.query || "")}" />
+          ${extraBtn}
           <button class="btn-mini" onclick="${opts.folderFn}('${jobId}')">${opts.folderBtnLabel}</button>
         </div>
       </div>
@@ -551,9 +555,13 @@ function renderTransferDrawerContents(drawerId, stateMap, jobId, opts) {
   let rowsHtml = slice
     .map((f) => {
       const badge = getJobFileBadge(f.status);
+      let badgeCls = badge.cls;
       let badgeLabel = badge.label;
       let sizeStr = f.size > 0 ? formatBytes(f.size) : "—";
-      if ((f.status === "downloading" || f.status === "uploading") && f.size > 0) {
+      if (f.status === "done" && f.overwritten) {
+        badgeCls = "downloading";
+        badgeLabel = "↻ Ghi đè";
+      } else if ((f.status === "downloading" || f.status === "uploading") && f.size > 0) {
         const doneBytes = f[opts.byteField] || 0;
         const pct = Math.min(100, Math.round((doneBytes / f.size) * 100));
         badgeLabel = `${f.status === "uploading" ? "↑" : "↻"} ${pct}%`;
@@ -561,7 +569,7 @@ function renderTransferDrawerContents(drawerId, stateMap, jobId, opts) {
       }
       return `
         <div class="job-file-row" title="${escapeHtml(f.error || f.rel || f.name)}">
-          <span class="job-file-badge ${badge.cls}">${badgeLabel}</span>
+          <span class="job-file-badge ${badgeCls}">${badgeLabel}</span>
           <span class="job-file-rel">${escapeHtml(f.rel || f.name)}</span>
           <span class="job-file-size">${sizeStr}</span>
         </div>
@@ -591,8 +599,10 @@ const DL_DRAWER_OPTS = {
 const UP_DRAWER_OPTS = {
   activeKey: "uploading",
   activeLabel: "Đang up",
-  folderBtnLabel: "📂 Mở thư mục nguồn",
+  folderBtnLabel: "📂 Thư mục máy",
   folderFn: "openUploadSource",
+  extraToolHtml: (jobId) =>
+    `<button class="btn-drive-open" style="padding:4px 10px;font-size:11.5px;" onclick="openUploadDriveFolder('${jobId}')" title="Mở thư mục đích trên Google Drive trong Explorer">☁ Mở trên Drive</button>`,
   loadMoreFn: "loadMoreUploadJobFiles",
   byteField: "uploaded",
   scanningText: "Đang tạo cấu trúc thư mục và quét file nguồn...",
@@ -943,7 +953,7 @@ async function init() {
   $("duplicateModeSelect").value = currentSettings.duplicate_mode || "rename";
   $("customWorkersInput").value = currentSettings.custom_workers || 6;
   $("uploadWorkersInput").value = currentSettings.upload_workers || 4;
-  $("uploadConflictSelect").value = currentSettings.upload_conflict_mode || "skip_same";
+  $("uploadConflictSelect").value = currentSettings.upload_conflict_mode || "ask";
   $("maxSpeedInput").value = currentSettings.max_speed_mbps || 0;
   $("reservePctInput").value =
     currentSettings.reserve_bandwidth_pct !== undefined ? currentSettings.reserve_bandwidth_pct : 20;
@@ -2388,6 +2398,28 @@ window.openUploadSource = async (jobId) => {
   }
 };
 
+window.openUploadDriveFolder = (jobId) => {
+  const job = latestUploadJobsMap[jobId];
+  if (!job) return;
+  const targetId = job.target_folder_id || "root";
+  const targetName = job.target_folder_name || "My Drive";
+  if (typeof isUploadExpanded !== "undefined" && isUploadExpanded) {
+    isUploadExpanded = false;
+    $("uploadQueueCard").classList.remove("expanded");
+    $("explorerCard").classList.remove("hidden");
+    $("uploadPanelResizer").classList.remove("hidden");
+    $("toggleExpandUploadBtn").textContent = "⤢ Mở rộng";
+  }
+  resetExplorerSearchState();
+  expStack =
+    targetId === "root"
+      ? [{ id: "root", name: treeRootName || "My Drive" }]
+      : [{ id: "root", name: treeRootName || "My Drive" }, { id: targetId, name: targetName }];
+  if (targetId !== "root") treeExpanded.add(targetId);
+  persistExplorerLocation();
+  switchTab("explorer", true);
+};
+
 function renderUploadJobs(jobs) {
   const list = $("uploadJobList");
   const empty = $("uploadEmptyState");
@@ -2482,39 +2514,43 @@ function renderUploadJobs(jobs) {
           ? `<div class="progress-track"><div class="progress-fill" style="width:${job.percent}%"></div></div>`
           : "";
 
+      const openDriveBtn = `<button class="btn-drive-open" title="Mở thư mục đích '${escapeHtml(job.target_folder_name || "My Drive")}' ngay trong Explorer" onclick="event.stopPropagation(); openUploadDriveFolder('${job.job_id}')">☁ Mở trên Drive</button>`;
       const openSrcBtn =
         Array.isArray(job.local_paths) && job.local_paths.length
-          ? `<button class="icon-action-btn" title="Mở thư mục nguồn trên máy" onclick="event.stopPropagation(); openUploadSource('${job.job_id}')">📁</button>`
+          ? `<button class="icon-action-btn" title="Mở thư mục nguồn trên ổ đĩa máy tính" onclick="event.stopPropagation(); openUploadSource('${job.job_id}')">📁</button>`
           : "";
 
       let actions = "";
       if (isRunning) {
         actions = `
+          ${openDriveBtn}
           ${openSrcBtn}
-          <button class="btn-pause" onclick="event.stopPropagation(); pauseUpload('${job.job_id}')">Tạm dừng</button>
-          <button class="btn-cancel" onclick="event.stopPropagation(); cancelUpload('${job.job_id}')">Huỷ tức thì</button>
+          <button class="btn-pause" onclick="event.stopPropagation(); pauseUpload('${job.job_id}')">⏸ Tạm dừng</button>
+          <button class="btn-cancel" onclick="event.stopPropagation(); cancelUpload('${job.job_id}')">✕ Huỷ tức thì</button>
         `;
       } else if (isPaused) {
         actions = `
+          ${openDriveBtn}
           ${openSrcBtn}
-          <button class="btn-resume" onclick="event.stopPropagation(); resumeUpload('${job.job_id}')">Tiếp tục</button>
-          <button class="btn-cancel" onclick="event.stopPropagation(); cancelUpload('${job.job_id}')">Huỷ</button>
+          <button class="btn-resume" onclick="event.stopPropagation(); resumeUpload('${job.job_id}')">▶ Tiếp tục</button>
+          <button class="btn-cancel" onclick="event.stopPropagation(); cancelUpload('${job.job_id}')">✕ Huỷ</button>
         `;
       } else {
-        const retryLabel = job.failed_files > 0 ? "Tải lại lỗi" : "Thử lại";
+        const retryLabel = job.failed_files > 0 ? "↻ Tải lại lỗi" : "↻ Thử lại";
         const retryBtn =
           job.can_retry_failed || job.status === "error"
             ? `<button class="btn-resume" onclick="event.stopPropagation(); resumeUpload('${job.job_id}')">${retryLabel}</button>`
             : "";
         actions = `
           ${retryBtn}
+          ${openDriveBtn}
           ${openSrcBtn}
           <button class="icon-action-btn" title="Xoá khỏi danh sách" onclick="event.stopPropagation(); removeUpload('${job.job_id}')">×</button>
         `;
       }
 
       const destChip = job.target_folder_name
-        ? `<span class="job-dest-chip" title="Đích: ${escapeHtml(job.target_folder_name)}">☁ ${escapeHtml(job.target_folder_name)}</span>`
+        ? `<span class="job-dest-chip" title="Bấm để mở thư mục '${escapeHtml(job.target_folder_name)}' trên Drive" onclick="event.stopPropagation(); openUploadDriveFolder('${job.job_id}')">☁ ${escapeHtml(job.target_folder_name)}</span>`
         : "";
 
       return `
@@ -2544,6 +2580,81 @@ function renderUploadJobs(jobs) {
     }
   });
 }
+
+// --- Upload Conflict Prompt Modal ---
+let pendingUploadConflict = null;
+
+function openUploadConflictModal(data) {
+  if (!data || !Array.isArray(data.paths) || !data.paths.length) return;
+  pendingUploadConflict = data;
+  const totalFiles = data.total_files || data.conflict_count || 0;
+  const cCount = data.conflict_count || (data.conflicts || []).length;
+  const folderName = data.target_folder_name || "Google Drive";
+  const matchedDirs = Array.isArray(data.matched_folders) && data.matched_folders.length
+    ? ` (gộp vào thư mục có sẵn: ${data.matched_folders.join(", ")})`
+    : "";
+  $("upConflictSummary").textContent =
+    `Thư mục "${folderName}" đã có ${cCount.toLocaleString("vi-VN")} file trùng tên${matchedDirs} (trên tổng ${totalFiles.toLocaleString("vi-VN")} file tải lên). Bạn muốn xử lý thế nào?`;
+
+  const listEl = $("upConflictList");
+  const rows = (data.conflicts || []).map((c) => {
+    let badgeHtml = `<span class="up-conflict-badge diff">Khác dung lượng</span>`;
+    if (c.same_md5 === true) {
+      badgeHtml = `<span class="up-conflict-badge same">Giống hệt MD5</span>`;
+    } else if (c.same_md5 === false) {
+      badgeHtml = `<span class="up-conflict-badge diff">Khác nội dung</span>`;
+    } else if (c.same_size) {
+      badgeHtml = `<span class="up-conflict-badge same">Cùng kích thước</span>`;
+    }
+    const szText = `Máy: ${formatBytes(c.local_size || 0)} ↔ Drive: ${formatBytes(c.remote_size || 0)}`;
+    return `
+      <div class="up-conflict-row" title="${escapeHtml(c.rel || c.name)}">
+        <div class="up-conflict-name">${escapeHtml(c.rel || c.name)}</div>
+        <div class="up-conflict-meta">
+          <span>${szText}</span>
+          ${badgeHtml}
+        </div>
+      </div>
+    `;
+  });
+  if (cCount > (data.conflicts || []).length) {
+    rows.push(
+      `<div class="up-conflict-row" style="justify-content:center;color:var(--text-muted);">...và ${(cCount - data.conflicts.length).toLocaleString("vi-VN")} file trùng khác</div>`
+    );
+  }
+  listEl.innerHTML = rows.join("");
+  $("upConflictRememberCheck").checked = false;
+  $("uploadConflictModal").classList.remove("hidden");
+}
+
+function closeUploadConflictModal() {
+  pendingUploadConflict = null;
+  $("uploadConflictModal").classList.add("hidden");
+}
+
+async function resolveUploadConflictChoice(choice) {
+  const data = pendingUploadConflict;
+  if (!data) return;
+  const remember = $("upConflictRememberCheck").checked;
+  closeUploadConflictModal();
+  if (remember) {
+    currentSettings.upload_conflict_mode = choice;
+    if ($("uploadConflictSelect")) $("uploadConflictSelect").value = choice;
+  }
+  await window.pywebview.api.upload_confirm_conflict(
+    data.paths,
+    data.target_folder_id || "root",
+    data.target_folder_name || "My Drive",
+    choice,
+    remember
+  );
+}
+
+$("closeUpConflictBtn").addEventListener("click", closeUploadConflictModal);
+$("upConflictCancelBtn").addEventListener("click", closeUploadConflictModal);
+$("upConflictOverwriteBtn").addEventListener("click", () => resolveUploadConflictChoice("overwrite"));
+$("upConflictSkipBtn").addEventListener("click", () => resolveUploadConflictChoice("skip_all"));
+$("upConflictKeepBtn").addEventListener("click", () => resolveUploadConflictChoice("keep_both"));
 
 // --- Storage Cleaner & Duplicate Analyzer ---
 let cleanerResult = null;

@@ -501,15 +501,81 @@ class AppBridge:
         valid = [p for p in (paths or []) if p and Path(p).exists()]
         if not valid:
             return {"ok": False, "error": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."}
+
+        target_name = folder_name or self._current_exp_folder_name or "My Drive"
+        mode = str(self._settings.get("upload_conflict_mode", "ask") or "ask")
+        workers = int(self._settings.get("upload_workers", 4) or 4)
+        notify = bool(self._settings.get("notify_on_done", True))
+
+        if mode != "ask":
+            self._uploader.enqueue(
+                local_paths=valid,
+                target_folder_id=target_id,
+                target_folder_name=target_name,
+                upload_workers=workers,
+                conflict_mode=mode,
+                notify_on_done=notify,
+            )
+            return {"ok": True, "count": len(valid)}
+
+        def _check_and_prompt() -> None:
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": True, "message": "🔍 Đang kiểm tra trùng tên trên Google Drive..."},
+            )
+            try:
+                res = self._uploader.check_conflicts(valid, target_id)
+            finally:
+                self._emit_to_ui("explorer_op", {"busy": False})
+
+            if res.get("ok") and int(res.get("conflict_count") or 0) > 0:
+                self._emit_to_ui(
+                    "upload_conflict_prompt",
+                    {
+                        "paths": valid,
+                        "target_folder_id": target_id,
+                        "target_folder_name": target_name,
+                        **res,
+                    },
+                )
+            else:
+                self._uploader.enqueue(
+                    local_paths=valid,
+                    target_folder_id=target_id,
+                    target_folder_name=target_name,
+                    upload_workers=workers,
+                    conflict_mode="skip_same",
+                    notify_on_done=notify,
+                )
+
+        threading.Thread(target=_check_and_prompt, daemon=True).start()
+        return {"ok": True, "count": len(valid), "checking": True}
+
+    def upload_confirm_conflict(
+        self,
+        paths: list[str],
+        target_folder_id: str,
+        target_folder_name: str,
+        choice: str,
+        remember: bool = False,
+    ) -> dict[str, Any]:
+        valid_choices = ("overwrite", "skip_all", "skip_same", "keep_both")
+        chosen = choice if choice in valid_choices else "skip_all"
+        valid = [p for p in (paths or []) if p and Path(p).exists()]
+        if not valid:
+            return {"ok": False, "error": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."}
+        if remember:
+            self._settings["upload_conflict_mode"] = chosen
+            save_settings(self._settings)
         self._uploader.enqueue(
             local_paths=valid,
-            target_folder_id=target_id,
-            target_folder_name=folder_name or self._current_exp_folder_name or "My Drive",
+            target_folder_id=target_folder_id or "root",
+            target_folder_name=target_folder_name or "My Drive",
             upload_workers=int(self._settings.get("upload_workers", 4) or 4),
-            conflict_mode=self._settings.get("upload_conflict_mode", "skip_same"),
+            conflict_mode=chosen,
             notify_on_done=bool(self._settings.get("notify_on_done", True)),
         )
-        return {"ok": True, "count": len(valid)}
+        return {"ok": True, "choice": chosen, "remembered": bool(remember)}
 
     def explorer_mkdir(self, parent_id: str, name: str) -> dict[str, Any]:
         try:
@@ -893,15 +959,7 @@ class AppBridge:
         result = self._window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True)
         if not result:
             return {"ok": False}
-        self._uploader.enqueue(
-            local_paths=list(result),
-            target_folder_id=folder_id or "root",
-            target_folder_name=folder_name or "My Drive",
-            upload_workers=int(self._settings.get("upload_workers", 4) or 4),
-            conflict_mode=self._settings.get("upload_conflict_mode", "skip_same"),
-            notify_on_done=bool(self._settings.get("notify_on_done", True)),
-        )
-        return {"ok": True}
+        return self.explorer_upload_paths(list(result), folder_id, folder_name)
 
     def upload_pick_folder(self, folder_id: str, folder_name: str) -> dict[str, Any]:
         if not self._window:
@@ -911,15 +969,7 @@ class AppBridge:
         result = self._window.create_file_dialog(webview.FOLDER_DIALOG)
         if not result:
             return {"ok": False}
-        self._uploader.enqueue(
-            local_paths=list(result),
-            target_folder_id=folder_id or "root",
-            target_folder_name=folder_name or "My Drive",
-            upload_workers=int(self._settings.get("upload_workers", 4) or 4),
-            conflict_mode=self._settings.get("upload_conflict_mode", "skip_same"),
-            notify_on_done=bool(self._settings.get("notify_on_done", True)),
-        )
-        return {"ok": True}
+        return self.explorer_upload_paths(list(result), folder_id, folder_name)
 
     def upload_pause(self, job_id: str) -> bool:
         return self._uploader.pause_job(job_id)

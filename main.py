@@ -936,6 +936,9 @@ class AppBridge:
     def upload_clear_completed(self) -> None:
         self._uploader.clear_completed()
 
+    def upload_get_job_files(self, job_id: str) -> dict[str, Any]:
+        return self._uploader.get_job_files(job_id)
+
     # --- Storage Cleaner API ---
     def cleaner_get_cached(self) -> dict[str, Any]:
         return {

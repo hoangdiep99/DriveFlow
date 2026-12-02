@@ -42,6 +42,9 @@ let lastUploadJobsSig = "";
 let latestJobsMap = {};
 let expandedJobIds = new Set();
 let jobDrawerState = {};
+let latestUploadJobsMap = {};
+let expandedUploadJobIds = new Set();
+let uploadJobDrawerState = {};
 let previewSearchQuery = "";
 let previewLimit = 300;
 let previewPendingText = "";
@@ -455,6 +458,8 @@ function getJobFileBadge(st) {
       return { cls: "done", label: "✓ Xong" };
     case "downloading":
       return { cls: "downloading", label: "↻ Đang tải" };
+    case "uploading":
+      return { cls: "downloading", label: "↑ Đang up" };
     case "skipped":
       return { cls: "skipped", label: "⏭ Đã có" };
     case "error":
@@ -468,16 +473,16 @@ function getJobFileBadge(st) {
   }
 }
 
-function renderJobDrawerContents(jobId) {
-  const drawer = document.getElementById(`drawer-${jobId}`);
-  const st = jobDrawerState[jobId];
+function renderTransferDrawerContents(drawerId, stateMap, jobId, opts) {
+  const drawer = document.getElementById(drawerId);
+  const st = stateMap[jobId];
   if (!drawer || !st || !st.data) return;
 
   const data = st.data;
   const c = data.counts || {};
   const filterDefs = [
     ["all", `Tất cả (${(c.all || 0).toLocaleString("vi-VN")})`],
-    ["downloading", `Đang tải (${(c.downloading || 0).toLocaleString("vi-VN")})`],
+    [opts.activeKey, `${opts.activeLabel} (${(c[opts.activeKey] || 0).toLocaleString("vi-VN")})`],
     ["pending", `Chờ (${(c.pending || 0).toLocaleString("vi-VN")})`],
     ["done", `Xong (${(c.done || 0).toLocaleString("vi-VN")})`],
     ["skipped", `Đã có (${(c.skipped || 0).toLocaleString("vi-VN")})`],
@@ -491,7 +496,7 @@ function renderJobDrawerContents(jobId) {
         <div class="job-drawer-filters"></div>
         <div class="job-drawer-tools">
           <input type="text" class="job-drawer-search" placeholder="Tìm file..." value="${escapeHtml(st.query || "")}" />
-          <button class="btn-mini" onclick="openJobFolder('${jobId}')">📂 Mở thư mục</button>
+          <button class="btn-mini" onclick="${opts.folderFn}('${jobId}')">${opts.folderBtnLabel}</button>
         </div>
       </div>
       <div class="job-files-scroll"></div>
@@ -500,7 +505,7 @@ function renderJobDrawerContents(jobId) {
     searchEl.addEventListener("input", () => {
       st.query = searchEl.value.trim().toLowerCase();
       st.limit = 150;
-      renderJobDrawerContents(jobId);
+      renderTransferDrawerContents(drawerId, stateMap, jobId, opts);
     });
   }
 
@@ -516,7 +521,7 @@ function renderJobDrawerContents(jobId) {
     btn.addEventListener("click", () => {
       st.filter = btn.dataset.filter || "all";
       st.limit = 150;
-      renderJobDrawerContents(jobId);
+      renderTransferDrawerContents(drawerId, stateMap, jobId, opts);
     });
   });
 
@@ -525,7 +530,7 @@ function renderJobDrawerContents(jobId) {
   let files = data.files || [];
   if (st.filter && st.filter !== "all") {
     files = files.filter((f) => {
-      if (st.filter === "pending") return !["downloading", "done", "skipped", "error"].includes(f.status);
+      if (st.filter === "pending") return ![opts.activeKey, "done", "skipped", "error"].includes(f.status);
       return f.status === st.filter;
     });
   }
@@ -535,8 +540,8 @@ function renderJobDrawerContents(jobId) {
 
   if (!files.length) {
     const emptyMsg =
-      data.status === "scanning"
-        ? "Đang quét danh sách file trên Google Drive..."
+      data.status === "scanning" || data.status === "preparing"
+        ? opts.scanningText
         : "Không có file nào khớp bộ lọc hiện tại.";
     scrollEl.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:8px 4px;">${emptyMsg}</div>`;
     return;
@@ -548,10 +553,11 @@ function renderJobDrawerContents(jobId) {
       const badge = getJobFileBadge(f.status);
       let badgeLabel = badge.label;
       let sizeStr = f.size > 0 ? formatBytes(f.size) : "—";
-      if (f.status === "downloading" && f.size > 0) {
-        const pct = Math.min(100, Math.round(((f.downloaded || 0) / f.size) * 100));
-        badgeLabel = `↻ ${pct}%`;
-        sizeStr = `${formatBytes(f.downloaded || 0)} / ${formatBytes(f.size)}`;
+      if ((f.status === "downloading" || f.status === "uploading") && f.size > 0) {
+        const doneBytes = f[opts.byteField] || 0;
+        const pct = Math.min(100, Math.round((doneBytes / f.size) * 100));
+        badgeLabel = `${f.status === "uploading" ? "↑" : "↻"} ${pct}%`;
+        sizeStr = `${formatBytes(doneBytes)} / ${formatBytes(f.size)}`;
       }
       return `
         <div class="job-file-row" title="${escapeHtml(f.error || f.rel || f.name)}">
@@ -565,11 +571,35 @@ function renderJobDrawerContents(jobId) {
 
   if (files.length > slice.length) {
     const rem = files.length - slice.length;
-    rowsHtml += `<button class="btn-mini" style="align-self:center;margin-top:4px;" onclick="loadMoreJobFiles('${jobId}')">Hiện thêm (${rem.toLocaleString("vi-VN")} file nữa)</button>`;
+    rowsHtml += `<button class="btn-mini" style="align-self:center;margin-top:4px;" onclick="${opts.loadMoreFn}('${jobId}')">Hiện thêm (${rem.toLocaleString("vi-VN")} file nữa)</button>`;
   }
 
   scrollEl.innerHTML = rowsHtml;
   scrollEl.scrollTop = prevTop;
+}
+
+const DL_DRAWER_OPTS = {
+  activeKey: "downloading",
+  activeLabel: "Đang tải",
+  folderBtnLabel: "📂 Mở thư mục",
+  folderFn: "openJobFolder",
+  loadMoreFn: "loadMoreJobFiles",
+  byteField: "downloaded",
+  scanningText: "Đang quét danh sách file trên Google Drive...",
+};
+
+const UP_DRAWER_OPTS = {
+  activeKey: "uploading",
+  activeLabel: "Đang up",
+  folderBtnLabel: "📂 Mở thư mục nguồn",
+  folderFn: "openUploadSource",
+  loadMoreFn: "loadMoreUploadJobFiles",
+  byteField: "uploaded",
+  scanningText: "Đang tạo cấu trúc thư mục và quét file nguồn...",
+};
+
+function renderJobDrawerContents(jobId) {
+  renderTransferDrawerContents(`drawer-${jobId}`, jobDrawerState, jobId, DL_DRAWER_OPTS);
 }
 
 async function refreshJobDrawer(jobId, force = false) {
@@ -607,6 +637,7 @@ window.toggleJobExpand = (jobId) => {
     if (card) card.classList.add("expanded");
     if (drawer) drawer.classList.remove("hidden");
     refreshJobDrawer(jobId, true);
+    setTimeout(() => drawer?.scrollIntoView({ block: "nearest", behavior: "smooth" }), 40);
   }
 };
 
@@ -2258,7 +2289,11 @@ $("toggleExpandUploadBtn").addEventListener("click", () => {
 window.pauseUpload = async (id) => window.pywebview.api.upload_pause(id);
 window.resumeUpload = async (id) => window.pywebview.api.upload_resume(id);
 window.cancelUpload = async (id) => window.pywebview.api.upload_cancel(id);
-window.removeUpload = async (id) => window.pywebview.api.upload_remove(id);
+window.removeUpload = async (id) => {
+  expandedUploadJobIds.delete(id);
+  delete uploadJobDrawerState[id];
+  return window.pywebview.api.upload_remove(id);
+};
 
 function formatUploadJobMeta(job, activeSpeedBps = 0) {
   const isPaused = job.status === "paused";
@@ -2297,9 +2332,70 @@ function formatUploadJobMeta(job, activeSpeedBps = 0) {
   return { text: job.error_message || "Lỗi tải lên", cls: "job-meta error-text" };
 }
 
+function renderUploadJobDrawerContents(jobId) {
+  renderTransferDrawerContents(`up-drawer-${jobId}`, uploadJobDrawerState, jobId, UP_DRAWER_OPTS);
+}
+
+async function refreshUploadJobDrawer(jobId, force = false) {
+  if (!expandedUploadJobIds.has(jobId)) return;
+  if (!uploadJobDrawerState[jobId]) {
+    uploadJobDrawerState[jobId] = { filter: "all", query: "", limit: 150, data: null, lastFetchAt: 0 };
+  }
+  const st = uploadJobDrawerState[jobId];
+  const now = Date.now();
+  if (!force && now - st.lastFetchAt < 900) return;
+  st.lastFetchAt = now;
+
+  const drawer = document.getElementById(`up-drawer-${jobId}`);
+  if (drawer && !st.data) {
+    drawer.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:4px 2px;">Đang tải danh sách file...</div>`;
+  }
+  try {
+    const res = await window.pywebview.api.upload_get_job_files(jobId);
+    if (res && res.ok && expandedUploadJobIds.has(jobId)) {
+      st.data = res;
+      renderUploadJobDrawerContents(jobId);
+    }
+  } catch (_) {}
+}
+
+window.toggleUploadJobExpand = (jobId) => {
+  const card = document.querySelector(`.job-item[data-upload-job-id="${jobId}"]`);
+  const drawer = document.getElementById(`up-drawer-${jobId}`);
+  if (expandedUploadJobIds.has(jobId)) {
+    expandedUploadJobIds.delete(jobId);
+    if (card) card.classList.remove("expanded");
+    if (drawer) drawer.classList.add("hidden");
+  } else {
+    expandedUploadJobIds.add(jobId);
+    if (card) card.classList.add("expanded");
+    if (drawer) drawer.classList.remove("hidden");
+    refreshUploadJobDrawer(jobId, true);
+    setTimeout(() => drawer?.scrollIntoView({ block: "nearest", behavior: "smooth" }), 40);
+  }
+};
+
+window.loadMoreUploadJobFiles = (jobId) => {
+  if (!uploadJobDrawerState[jobId]) return;
+  uploadJobDrawerState[jobId].limit = (uploadJobDrawerState[jobId].limit || 150) + 200;
+  renderUploadJobDrawerContents(jobId);
+};
+
+window.openUploadSource = async (jobId) => {
+  const paths = latestUploadJobsMap[jobId]?.local_paths || [];
+  if (paths.length && paths[0]) {
+    await window.pywebview.api.open_folder(paths[0]);
+  }
+};
+
 function renderUploadJobs(jobs) {
   const list = $("uploadJobList");
   const empty = $("uploadEmptyState");
+  latestUploadJobsMap = {};
+  jobs.forEach((j) => {
+    latestUploadJobsMap[j.job_id] = j;
+  });
+
   const doneCount = jobs.filter((j) => j.status === "done").length;
   const activeJob = jobs.find((j) => j.status === "uploading");
   let activeSpeedBps = 0;
@@ -2338,10 +2434,12 @@ function renderUploadJobs(jobs) {
     return;
   }
 
-  const sig = jobs.map((j) => `${j.job_id}:${j.status}`).join("|");
+  const sig = jobs
+    .map((j) => `${j.job_id}:${j.status}:${j.failed_files || 0}:${j.title || ""}`)
+    .join("|");
   if (sig === lastUploadJobsSig) {
     jobs.forEach((job) => {
-      const card = list.querySelector(`.job-item[data-job-id="${job.job_id}"]`);
+      const card = list.querySelector(`.job-item[data-upload-job-id="${job.job_id}"]`);
       if (!card) return;
       const meta = formatUploadJobMeta(job, activeSpeedBps);
       const metaEl = card.querySelector(".job-meta");
@@ -2352,6 +2450,9 @@ function renderUploadJobs(jobs) {
       }
       const fillEl = card.querySelector(".progress-fill");
       if (fillEl) fillEl.style.width = `${job.percent}%`;
+      if (expandedUploadJobIds.has(job.job_id)) {
+        refreshUploadJobDrawer(job.job_id, false);
+      }
     });
     return;
   }
@@ -2361,6 +2462,7 @@ function renderUploadJobs(jobs) {
     .map((job) => {
       const isRunning = ["queued", "preparing", "uploading"].includes(job.status);
       const isPaused = job.status === "paused";
+      const isExp = expandedUploadJobIds.has(job.job_id);
       let iconClass = "active";
       let iconChar = "↑";
       if (job.status === "done") {
@@ -2380,32 +2482,67 @@ function renderUploadJobs(jobs) {
           ? `<div class="progress-track"><div class="progress-fill" style="width:${job.percent}%"></div></div>`
           : "";
 
+      const openSrcBtn =
+        Array.isArray(job.local_paths) && job.local_paths.length
+          ? `<button class="icon-action-btn" title="Mở thư mục nguồn trên máy" onclick="event.stopPropagation(); openUploadSource('${job.job_id}')">📁</button>`
+          : "";
+
       let actions = "";
       if (isRunning) {
-        actions = `<button class="btn-pause" onclick="pauseUpload('${job.job_id}')">Tạm dừng</button><button class="btn-cancel" onclick="cancelUpload('${job.job_id}')">Huỷ</button>`;
+        actions = `
+          ${openSrcBtn}
+          <button class="btn-pause" onclick="event.stopPropagation(); pauseUpload('${job.job_id}')">Tạm dừng</button>
+          <button class="btn-cancel" onclick="event.stopPropagation(); cancelUpload('${job.job_id}')">Huỷ tức thì</button>
+        `;
       } else if (isPaused) {
-        actions = `<button class="btn-resume" onclick="resumeUpload('${job.job_id}')">Tiếp tục</button><button class="btn-cancel" onclick="cancelUpload('${job.job_id}')">Huỷ</button>`;
+        actions = `
+          ${openSrcBtn}
+          <button class="btn-resume" onclick="event.stopPropagation(); resumeUpload('${job.job_id}')">Tiếp tục</button>
+          <button class="btn-cancel" onclick="event.stopPropagation(); cancelUpload('${job.job_id}')">Huỷ</button>
+        `;
       } else {
+        const retryLabel = job.failed_files > 0 ? "Tải lại lỗi" : "Thử lại";
         const retryBtn =
-          job.status === "error"
-            ? `<button class="btn-resume" onclick="resumeUpload('${job.job_id}')">Thử lại</button>`
+          job.can_retry_failed || job.status === "error"
+            ? `<button class="btn-resume" onclick="event.stopPropagation(); resumeUpload('${job.job_id}')">${retryLabel}</button>`
             : "";
-        actions = `${retryBtn}<button class="icon-action-btn" onclick="removeUpload('${job.job_id}')">×</button>`;
+        actions = `
+          ${retryBtn}
+          ${openSrcBtn}
+          <button class="icon-action-btn" title="Xoá khỏi danh sách" onclick="event.stopPropagation(); removeUpload('${job.job_id}')">×</button>
+        `;
       }
 
+      const destChip = job.target_folder_name
+        ? `<span class="job-dest-chip" title="Đích: ${escapeHtml(job.target_folder_name)}">☁ ${escapeHtml(job.target_folder_name)}</span>`
+        : "";
+
       return `
-        <div class="job-item" data-job-id="${job.job_id}">
-          <div class="job-status-icon ${iconClass}">${iconChar}</div>
-          <div class="job-info">
-            <div class="job-title">${escapeHtml(job.title)}</div>
-            <div class="${meta.cls}" title="${escapeHtml(meta.text)}">${escapeHtml(meta.text)}</div>
-            ${bar}
+        <div class="job-item ${isExp ? "expanded" : ""}" data-upload-job-id="${job.job_id}">
+          <div class="job-item-head" onclick="toggleUploadJobExpand('${job.job_id}')" title="Bấm để xem danh sách file và tiến trình tải lên">
+            <span class="job-chevron">▶</span>
+            <div class="job-status-icon ${iconClass}">${iconChar}</div>
+            <div class="job-info">
+              <div class="job-title-row">
+                <div class="job-title">${escapeHtml(job.title)}</div>
+                ${destChip}
+              </div>
+              <div class="${meta.cls}" title="${escapeHtml(meta.text)}">${escapeHtml(meta.text)}</div>
+              ${bar}
+            </div>
+            <div class="job-actions">${actions}</div>
           </div>
-          <div class="job-actions">${actions}</div>
+          <div class="job-files-drawer ${isExp ? "" : "hidden"}" id="up-drawer-${job.job_id}"></div>
         </div>
       `;
     })
     .join("");
+
+  jobs.forEach((job) => {
+    if (expandedUploadJobIds.has(job.job_id)) {
+      refreshUploadJobDrawer(job.job_id, true);
+    }
+  });
 }
 
 // --- Storage Cleaner & Duplicate Analyzer ---

@@ -1512,3 +1512,82 @@ def test_download_history_persistence_and_crash_resume_without_duplicates(tmp_pa
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_upload_job_files_status_and_fallback(tmp_path: Path):
+    from core.drive_auth import DriveAuthManager
+    from core.uploader import UploadFileTask, UploadJob, UploadManager
+
+    mgr = UploadManager(auth=DriveAuthManager(), on_event=lambda *_: None, history_path=tmp_path / "uh.json")
+    t1 = UploadFileTask(
+        local_path=tmp_path / "a.jpg",
+        name="a.jpg",
+        size=1000,
+        drive_parent_id="p1",
+        relative_path="Album/a.jpg",
+        uploaded_offset=1000,
+        completed=True,
+        status="done",
+    )
+    t2 = UploadFileTask(
+        local_path=tmp_path / "b.mov",
+        name="b.mov",
+        size=5000,
+        drive_parent_id="p1",
+        relative_path="Album/b.mov",
+        uploaded_offset=2000,
+        live_offset=2500,
+        completed=False,
+        status="uploading",
+    )
+    t3 = UploadFileTask(
+        local_path=tmp_path / "c.raw",
+        name="c.raw",
+        size=3000,
+        drive_parent_id="p1",
+        relative_path="Album/c.raw",
+        completed=False,
+        status="error",
+        error_message="Network drop",
+    )
+    job = UploadJob(
+        job_id="up_ui_1",
+        local_paths=[str(tmp_path)],
+        target_folder_id="p1",
+        target_folder_name="tets",
+        status="uploading",
+        title="Album (+2 mục)",
+        tasks=[t1, t2, t3],
+    )
+    with mgr._lock:
+        mgr._jobs["up_ui_1"] = job
+
+    res = mgr.get_job_files("up_ui_1")
+    assert res["ok"] is True
+    assert res["target_folder_name"] == "tets"
+    assert res["counts"]["all"] == 3
+    assert res["counts"]["done"] == 1
+    assert res["counts"]["uploading"] == 1
+    assert res["counts"]["error"] == 1
+    assert res["files"][1]["uploaded"] == 2500
+    assert res["files"][2]["error"] == "Network drop"
+
+    # Fallback disk scan when job tasks haven't populated yet (queued)
+    src_dir = tmp_path / "Shoot"
+    src_dir.mkdir()
+    (src_dir / "img1.jpg").write_bytes(b"1234")
+    queued_job = UploadJob(
+        job_id="up_q_1",
+        local_paths=[str(src_dir)],
+        target_folder_id="p1",
+        target_folder_name="tets",
+        status="queued",
+        title="Shoot",
+    )
+    with mgr._lock:
+        mgr._jobs["up_q_1"] = queued_job
+    qres = mgr.get_job_files("up_q_1")
+    assert qres["ok"] is True
+    assert qres["counts"]["all"] == 1
+    assert qres["counts"]["pending"] == 1
+    assert qres["files"][0]["name"] == "img1.jpg"

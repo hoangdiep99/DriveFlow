@@ -323,6 +323,9 @@ class UploadFileTask:
     session_uri: Optional[str] = None
     uploaded_offset: int = 0
     completed: bool = False
+    status: str = "pending"  # pending | uploading | done | skipped | error | paused | cancelled
+    error_message: str = ""
+    live_offset: int = field(default=0, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -334,10 +337,15 @@ class UploadFileTask:
             "session_uri": self.session_uri,
             "uploaded_offset": self.uploaded_offset,
             "completed": self.completed,
+            "status": self.status,
+            "error_message": self.error_message,
         }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "UploadFileTask":
+        completed = bool(raw.get("completed", False))
+        offset = max(0, int(raw.get("uploaded_offset") or 0))
+        default_st = "done" if completed else "pending"
         return cls(
             local_path=Path(raw.get("local_path") or ""),
             name=raw.get("name") or "",
@@ -345,8 +353,11 @@ class UploadFileTask:
             drive_parent_id=raw.get("drive_parent_id") or "root",
             relative_path=raw.get("relative_path") or "",
             session_uri=raw.get("session_uri") or None,
-            uploaded_offset=max(0, int(raw.get("uploaded_offset") or 0)),
-            completed=bool(raw.get("completed", False)),
+            uploaded_offset=offset,
+            completed=completed,
+            status=str(raw.get("status") or default_st),
+            error_message=str(raw.get("error_message") or ""),
+            live_offset=offset,
         )
 
 
@@ -450,6 +461,7 @@ class UploadJob:
             "eta_sec": round(self.eta_sec, 1),
             "elapsed_sec": round(self.elapsed_sec, 1),
             "error_message": self.error_message,
+            "can_retry_failed": self.failed_files > 0 or self.status == "error",
             "local_paths": self.local_paths,
             "upload_workers": self.upload_workers,
             "conflict_mode": self.conflict_mode,
@@ -585,6 +597,10 @@ class UploadManager:
                 status = "paused" if interrupted else raw_status
                 raw_tasks = item.get("tasks") or []
                 tasks = [UploadFileTask.from_dict(t) for t in raw_tasks if isinstance(t, dict)]
+                if interrupted:
+                    for t in tasks:
+                        if t.status in ("pending", "uploading"):
+                            t.status = "paused"
                 local_paths = list(item.get("local_paths") or [])
                 if not local_paths and not tasks:
                     continue
@@ -728,6 +744,9 @@ class UploadManager:
             job.status = "paused"
             job.speed_bps = 0.0
             job.eta_sec = 0.0
+            for t in job.tasks:
+                if t.status in ("pending", "uploading"):
+                    t.status = "paused"
             self._log("warn", f"Tạm dừng tải lên: {job.title}")
         self._emit_jobs()
         return True
@@ -735,13 +754,17 @@ class UploadManager:
     def resume_job(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job or job.status not in ("paused", "error"):
+            if not job or (job.status not in ("paused", "error") and job.failed_files <= 0):
                 return False
             job.pause_event.clear()
             job.cancel_event.clear()
             job.error_message = ""
             job.failed_files = 0
             job.status = "queued"
+            for t in job.tasks:
+                if not t.completed and t.status in ("paused", "error", "cancelled"):
+                    t.status = "pending"
+                    t.error_message = ""
             self._log("info", f"Tiếp tục tải lên: {job.title}")
         self._queue.put(job_id)
         self._emit_jobs()
@@ -757,9 +780,126 @@ class UploadManager:
                 job.status = "cancelled"
                 job.speed_bps = 0.0
                 job.eta_sec = 0.0
+                for t in job.tasks:
+                    if not t.completed and t.status in ("pending", "uploading", "paused"):
+                        t.status = "cancelled"
                 self._log("warn", f"Huỷ tức thì tải lên: {job.title}")
         self._emit_jobs()
         return True
+
+    def get_job_files(self, job_id: str) -> dict[str, Any]:
+        """Return per-file upload status list for an active or historical upload job."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return {"ok": False, "error": "Không tìm thấy mục tải lên."}
+            job_status = job.status
+            local_paths = list(job.local_paths)
+            tasks_snap = list(job.tasks)
+            target_folder_name = job.target_folder_name
+
+        files_out: list[dict[str, Any]] = []
+        counts = {"all": 0, "uploading": 0, "done": 0, "pending": 0, "skipped": 0, "error": 0}
+
+        if tasks_snap:
+            for idx, t in enumerate(tasks_snap):
+                st = t.status
+                if t.completed and st not in ("done", "skipped"):
+                    st = "done"
+                counts["all"] += 1
+                if st == "uploading":
+                    counts["uploading"] += 1
+                elif st == "done":
+                    counts["done"] += 1
+                elif st == "skipped":
+                    counts["skipped"] += 1
+                elif st == "error":
+                    counts["error"] += 1
+                else:
+                    counts["pending"] += 1
+
+                up_b = max(t.uploaded_offset, t.live_offset)
+                if st in ("done", "skipped") and t.size > 0:
+                    up_b = t.size
+                elif t.size > 0:
+                    up_b = min(t.size, up_b)
+                files_out.append(
+                    {
+                        "id": f"up_{idx}",
+                        "name": t.name,
+                        "rel": t.relative_path or t.name,
+                        "size": t.size,
+                        "uploaded": max(0, up_b),
+                        "status": st,
+                        "error": t.error_message,
+                        "local_path": str(t.local_path),
+                    }
+                )
+        elif local_paths:
+            fallback_status = (
+                "done"
+                if job_status == "done"
+                else ("cancelled" if job_status == "cancelled" else ("paused" if job_status == "paused" else "pending"))
+            )
+            for raw_p in local_paths:
+                p = Path(raw_p)
+                if not p.exists():
+                    continue
+                if p.is_file():
+                    sz = p.stat().st_size
+                    counts["all"] += 1
+                    counts["done" if fallback_status == "done" else "pending"] += 1
+                    files_out.append(
+                        {
+                            "id": f"loc_{len(files_out)}",
+                            "name": p.name,
+                            "rel": p.name,
+                            "size": sz,
+                            "uploaded": sz if fallback_status == "done" else 0,
+                            "status": fallback_status,
+                            "error": "",
+                            "local_path": str(p),
+                        }
+                    )
+                elif p.is_dir():
+                    for root, _, fnames in os.walk(p):
+                        root_p = Path(root)
+                        for fn in fnames:
+                            fp = root_p / fn
+                            if not fp.is_file():
+                                continue
+                            sz = fp.stat().st_size
+                            rel = str(fp.relative_to(p.parent)).replace("\\", "/")
+                            counts["all"] += 1
+                            counts["done" if fallback_status == "done" else "pending"] += 1
+                            files_out.append(
+                                {
+                                    "id": f"loc_{len(files_out)}",
+                                    "name": fn,
+                                    "rel": rel,
+                                    "size": sz,
+                                    "uploaded": sz if fallback_status == "done" else 0,
+                                    "status": fallback_status,
+                                    "error": "",
+                                    "local_path": str(fp),
+                                }
+                            )
+                            if len(files_out) >= 3000:
+                                break
+                        if len(files_out) >= 3000:
+                            break
+                if len(files_out) >= 3000:
+                    break
+
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "status": job_status,
+            "target_folder_name": target_folder_name,
+            "local_path": local_paths[0] if local_paths else "",
+            "counts": counts,
+            "files": files_out,
+        }
 
     def remove_job(self, job_id: str) -> None:
         with self._lock:
@@ -940,7 +1080,20 @@ class UploadManager:
 
         # Reconcile uploaded_bytes & pending list accurately (important when resuming after restart)
         pending = [t for t in job.tasks if not t.completed]
+        for t in pending:
+            t.status = "pending"
+            t.error_message = ""
+            t.live_offset = t.uploaded_offset
+        job.total_files = len(job.tasks)
+        job.completed_files = sum(1 for t in job.tasks if t.completed and t.status != "skipped")
+        job.skipped_files = sum(1 for t in job.tasks if t.status == "skipped")
+        job.failed_files = 0
         job.uploaded_bytes = sum(t.size if t.completed else t.uploaded_offset for t in job.tasks)
+
+        if not pending:
+            job.status = "done"
+            self._emit_jobs()
+            return
 
         # Pre-check existing files only for Drive folders still having pending uploads
         existing_by_folder: dict[str, dict[str, dict[str, Any]]] = {}
@@ -988,27 +1141,36 @@ class UploadManager:
                     self._emit_jobs(force_save=False)
 
         with ThreadPoolExecutor(max_workers=job.upload_workers) as pool:
-            futures = [
+            future_map = {
                 pool.submit(
                     self._upload_one,
                     job,
                     t,
                     existing_by_folder.get(t.drive_parent_id, {}),
                     on_chunk,
-                )
+                ): t
                 for t in pending
-            ]
-            for fut in as_completed(futures):
+            }
+            for fut in as_completed(future_map):
+                task = future_map[fut]
                 if self._is_stopped(job):
                     break
                 status, err = fut.result()
                 with progress_lock:
                     if status == "ok":
                         job.completed_files += 1
+                        task.status = "done"
+                        task.error_message = ""
                     elif status == "skipped":
                         job.skipped_files += 1
+                        task.status = "skipped"
+                        task.error_message = ""
+                    elif status == "stopped":
+                        task.status = "cancelled" if job.cancel_event.is_set() else "paused"
                     else:
                         job.failed_files += 1
+                        task.status = "error"
+                        task.error_message = err or f"Lỗi tải lên '{task.name}'"
                         if err:
                             self._log("error", err)
                     job.elapsed_sec = prev_elapsed + (time.time() - start_time)
@@ -1045,10 +1207,21 @@ class UploadManager:
         existing_files: dict[str, dict[str, Any]],
         on_chunk: Callable[..., None],
     ) -> tuple[str, str]:
+        task.status = "uploading"
+        task.error_message = ""
+        task.live_offset = task.uploaded_offset
+
+        def on_task_chunk(delta: int, counted_for_speed: bool = True) -> None:
+            task.live_offset = max(0, min(task.size, task.live_offset + delta) if task.size > 0 else max(0, task.live_offset + delta))
+            on_chunk(delta, counted_for_speed=counted_for_speed)
+
         existing = existing_files.get(task.name)
         overwrite_id: Optional[str] = None
         if not task.local_path.exists():
-            return "error", f"Không tìm thấy file nguồn '{task.local_path}' để tiếp tục tải lên."
+            err = f"Không tìm thấy file nguồn '{task.local_path}' để tiếp tục tải lên."
+            task.status = "error"
+            task.error_message = err
+            return "error", err
         if existing:
             if job.conflict_mode == "skip_same":
                 if int(existing.get("size") or -1) == task.size:
@@ -1056,9 +1229,11 @@ class UploadManager:
                     if not remote_md5 or compute_file_md5(task.local_path) == remote_md5:
                         delta = task.size - task.uploaded_offset
                         if delta:
-                            on_chunk(delta, counted_for_speed=False)
+                            on_task_chunk(delta, counted_for_speed=False)
                         task.uploaded_offset = task.size
+                        task.live_offset = task.size
                         task.completed = True
+                        task.status = "skipped"
                         return "skipped", ""
             elif job.conflict_mode == "overwrite":
                 overwrite_id = existing["id"]
@@ -1070,8 +1245,9 @@ class UploadManager:
             clamped = max(0, min(task.size, new_offset))
             delta = clamped - task.uploaded_offset
             if delta:
-                on_chunk(delta, counted_for_speed=False)
+                on_task_chunk(delta, counted_for_speed=False)
             task.uploaded_offset = clamped
+            task.live_offset = clamped
 
         consecutive_errors = 0
         needs_offset_sync = bool(task.session_uri)
@@ -1090,6 +1266,7 @@ class UploadManager:
                     if state == "ok":
                         reconcile_offset(task.size)
                         task.completed = True
+                        task.status = "done"
                         return "ok", ""
                     if state == "resume":
                         reconcile_offset(next_off)
@@ -1152,11 +1329,13 @@ class UploadManager:
                         raise RuntimeError("HTTP 401 (đang làm mới token)")
                     put_resp.raise_for_status()
                     task.completed = True
+                    task.status = "done"
                     return "ok", ""
 
                 with open(task.local_path, "rb") as f:
                     while task.uploaded_offset < task.size:
                         if self._is_stopped(job):
+                            task.status = "cancelled" if job.cancel_event.is_set() else "paused"
                             return "stopped", ""
                         remaining = task.size - task.uploaded_offset
                         chunk_len = self.choose_chunk_size(job.speed_bps, remaining)
@@ -1176,7 +1355,7 @@ class UploadManager:
                             slice_size=slice_size,
                             limiter=self.limiter,
                             is_stopped=lambda: self._is_stopped(job),
-                            on_progress=on_chunk,
+                            on_progress=on_task_chunk,
                         )
                         put_headers = {
                             "Content-Length": str(chunk_len),
@@ -1191,20 +1370,23 @@ class UploadManager:
                             )
                         except _UploadStoppedError:
                             if stream.bytes_reported:
-                                on_chunk(-stream.bytes_reported, counted_for_speed=False)
+                                on_task_chunk(-stream.bytes_reported, counted_for_speed=False)
+                            task.status = "cancelled" if job.cancel_event.is_set() else "paused"
                             return "stopped", ""
                         except Exception:
                             if stream.bytes_reported:
-                                on_chunk(-stream.bytes_reported, counted_for_speed=False)
+                                on_task_chunk(-stream.bytes_reported, counted_for_speed=False)
                             needs_offset_sync = True
                             raise
 
                         if put_resp.status_code in (200, 201):
                             delta = (task.size - start_offset) - stream.bytes_reported
                             if delta:
-                                on_chunk(delta, counted_for_speed=False)
+                                on_task_chunk(delta, counted_for_speed=False)
                             task.uploaded_offset = task.size
+                            task.live_offset = task.size
                             task.completed = True
+                            task.status = "done"
                             consecutive_errors = 0
                             return "ok", ""
 
@@ -1217,15 +1399,16 @@ class UploadManager:
                             )
                             delta = (confirmed_offset - start_offset) - stream.bytes_reported
                             if delta:
-                                on_chunk(delta, counted_for_speed=False)
+                                on_task_chunk(delta, counted_for_speed=False)
                             if confirmed_offset > task.uploaded_offset:
                                 consecutive_errors = 0
                             task.uploaded_offset = confirmed_offset
+                            task.live_offset = confirmed_offset
                             continue
 
                         # Non-success status: roll back unconfirmed streamed bytes before handling
                         if stream.bytes_reported:
-                            on_chunk(-stream.bytes_reported, counted_for_speed=False)
+                            on_task_chunk(-stream.bytes_reported, counted_for_speed=False)
 
                         if put_resp.status_code == 401:
                             self.auth.force_refresh_token()
@@ -1242,9 +1425,12 @@ class UploadManager:
                         put_resp.raise_for_status()
 
                 task.completed = True
+                task.status = "done"
+                task.live_offset = task.size
                 return "ok", ""
             except Exception as exc:
                 if self._is_stopped(job):
+                    task.status = "cancelled" if job.cancel_event.is_set() else "paused"
                     return "stopped", ""
                 if maybe_enable_ipv4_fallback(exc):
                     self._log(
@@ -1255,6 +1441,9 @@ class UploadManager:
                 if consecutive_errors < 5:
                     time.sleep(min(15.0, (1.5 ** consecutive_errors) + random.uniform(0.1, 0.5)))
                     continue
-                return "error", f"Lỗi tải lên '{task.name}': {format_network_error_vi(exc)}"
+                err_msg = f"Lỗi tải lên '{task.name}': {format_network_error_vi(exc)}"
+                task.status = "error"
+                task.error_message = err_msg
+                return "error", err_msg
 
         return "error", f"Lỗi tải lên '{task.name}'"

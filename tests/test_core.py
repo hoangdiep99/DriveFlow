@@ -2167,5 +2167,166 @@ def test_cross_account_transfer_copy_fallback_and_move(tmp_path: Path):
     assert task2.copied_id == "dst_stream_1"
 
 
+def test_transfer_quota_precheck_retry_and_job_files(tmp_path: Path):
+    import threading
+    from core.transfer import CrossAccountTransferManager, TransferFileTask, TransferJob
+
+    class Exec:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def execute(self):
+            return self._fn()
+
+    class DstAbout:
+        def get(self, fields="storageQuota"):
+            # Only 500 MB free while pending task needs 2 GB
+            return Exec(lambda: {"storageQuota": {"limit": str(5 * 1024**3), "usage": str(int(4.5 * 1024**3))}})
+
+    class DstSvc:
+        def about(self):
+            return DstAbout()
+
+        def files(self):
+            raise AssertionError("Should abort before listing or copying when quota is insufficient")
+
+    class StubAuth:
+        def get_service_for_account(self, email):
+            return DstSvc() if email == "dst@gmail.com" else object()
+
+    events = []
+    mgr = CrossAccountTransferManager(
+        auth=StubAuth(),
+        on_event=lambda et, p: events.append((et, p)),
+        history_path=tmp_path / "tr_quota.json",
+    )
+    t_big = TransferFileTask(
+        src_id="big_1",
+        name="big_raw.nef",
+        mime_type="image/x-nikon-nef",
+        size=2 * 1024**3,
+        src_parent_id="root",
+        dst_parent_id="dst_dir",
+        relative_path="big_raw.nef",
+    )
+    job = TransferJob(
+        job_id="tr_quota",
+        src_email="src@gmail.com",
+        dst_email="dst@gmail.com",
+        items=[{"id": "big_1", "name": "big_raw.nef", "size": 2 * 1024**3}],
+        dst_folder_id="dst_dir",
+        dst_folder_name="Backup",
+        tasks=[t_big],
+        total_files=1,
+        total_bytes=2 * 1024**3,
+    )
+    with mgr._lock:
+        mgr._jobs["tr_quota"] = job
+        mgr._job_order = ["tr_quota"]
+
+    mgr._process_job(job)
+    assert job.status == "error"
+    assert "không đủ dung lượng" in job.error_message
+
+    # Verify get_job_files & retry_failed behavior
+    t_ok = TransferFileTask(
+        src_id="ok_1",
+        name="done.jpg",
+        mime_type="image/jpeg",
+        size=100,
+        src_parent_id="root",
+        dst_parent_id="dst_dir",
+        relative_path="done.jpg",
+        completed=True,
+        status="done",
+        method="server_copy",
+    )
+    t_err = TransferFileTask(
+        src_id="err_1",
+        name="fail.jpg",
+        mime_type="image/jpeg",
+        size=200,
+        src_parent_id="root",
+        dst_parent_id="dst_dir",
+        relative_path="fail.jpg",
+        completed=False,
+        status="error",
+        error_message="403",
+    )
+    job.tasks = [t_ok, t_err]
+    job.failed_files = 1
+
+    gf = mgr.get_job_files("tr_quota")
+    assert gf["ok"] is True
+    assert gf["counts"]["done"] == 1
+    assert gf["counts"]["error"] == 1
+    assert gf["files"][0]["method"] == "server_copy"
+
+    # Block worker with dummy gate so retry_failed queue state can be inspected safely
+    gate = threading.Event()
+    started = threading.Event()
+    dispatched = []
+
+    def _fake_proc(j):
+        dispatched.append(j.job_id)
+        if j.job_id == "hold":
+            started.set()
+            gate.wait(timeout=2.0)
+
+    mgr._process_job = _fake_proc
+    hold_job = TransferJob(job_id="hold", src_email="a", dst_email="b", items=[], dst_folder_id="r", dst_folder_name="R")
+    with mgr._queue_cond:
+        mgr._jobs["hold"] = hold_job
+        mgr._pending_queue = ["hold"]
+        mgr._queue_cond.notify_all()
+    assert started.wait(timeout=2.0)
+
+    assert mgr.retry_failed("tr_quota") is True
+    assert t_err.status == "pending"
+    assert t_err.error_message == ""
+    assert job.status == "queued"
+    gate.set()
+
+
+def test_uploader_and_downloader_route_account_email(tmp_path: Path):
+    from core.downloader import DownloadManager
+    from core.drive_parser import DriveTarget
+    from core.uploader import UploadFileTask, UploadManager
+
+    class MultiAuth:
+        def is_connected(self): return True
+        def get_access_token(self): return "tok_default"
+        def get_access_token_for_account(self, email): return f"tok:{email}"
+        def get_service(self): return "svc_default"
+        def get_service_for_account(self, email): return f"svc:{email}"
+        def force_refresh_token(self, email=""): return f"ref:{email}"
+
+    events = []
+    up = UploadManager(auth=MultiAuth(), on_event=lambda et, p: events.append((et, p)), history_path=tmp_path / "u.json")
+    assert up._token_for("acc2@gmail.com") == "tok:acc2@gmail.com"
+    assert up._svc_for("acc2@gmail.com") == "svc:acc2@gmail.com"
+
+    f = tmp_path / "photo.jpg"
+    f.write_bytes(b"123")
+    task = UploadFileTask(local_path=f, name="photo.jpg", size=3, drive_parent_id="p1", relative_path="photo.jpg")
+
+    class R:
+        def json(self):
+            return {"id": "f1", "name": "photo.jpg"}
+
+    up._emit_uploaded_item(task, R(), "image/jpeg", account_email="acc2@gmail.com")
+    added = [p for et, p in events if et == "explorer_item_added"]
+    assert added[0]["account_email"] == "acc2@gmail.com"
+
+    dl = DownloadManager(auth=MultiAuth(), on_event=lambda *_: None, get_api_key=lambda: "", history_path=tmp_path / "d.json")
+    assert dl._token_for("acc2@gmail.com") == "tok:acc2@gmail.com"
+    gate = [False]
+    dl._process_job = lambda j, retry_only=False: gate.__setitem__(0, j.account_email == "acc2@gmail.com")
+    dl.enqueue([DriveTarget(original_url="https://drive.google.com/file/d/abc", item_id="abc", kind_hint="file")], str(tmp_path), account_email="acc2@gmail.com")
+    dl._queue.join()
+    assert gate[0] is True
+
+
+
 
 

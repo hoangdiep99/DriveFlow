@@ -255,6 +255,56 @@ class CrossAccountTransferManager:
         with self._lock:
             return [self._jobs[jid].to_dict() for jid in self._job_order if jid in self._jobs]
 
+    def get_job_files(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return {"ok": False, "error": "Không tìm thấy tác vụ."}
+            tasks_snap = list(job.tasks)
+            job_status = job.status
+            dst_name = job.dst_folder_name
+            src_email = job.src_email
+            dst_email = job.dst_email
+
+        files_out: list[dict[str, Any]] = []
+        counts = {"all": 0, "transferring": 0, "done": 0, "pending": 0, "skipped": 0, "error": 0}
+        for idx, t in enumerate(tasks_snap):
+            st = t.status
+            counts["all"] += 1
+            if st == "transferring":
+                counts["transferring"] += 1
+            elif st == "done":
+                counts["done"] += 1
+            elif st == "skipped":
+                counts["skipped"] += 1
+            elif st == "error":
+                counts["error"] += 1
+            else:
+                counts["pending"] += 1
+            done_b = t.size if st in ("done", "skipped") else 0
+            files_out.append(
+                {
+                    "id": t.src_id or f"tr_{idx}",
+                    "name": t.name,
+                    "rel": t.relative_path or t.name,
+                    "size": t.size,
+                    "transferred": done_b,
+                    "status": st,
+                    "method": t.method or "",
+                    "error": t.error_message,
+                }
+            )
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "status": job_status,
+            "dst_folder_name": dst_name,
+            "src_email": src_email,
+            "dst_email": dst_email,
+            "counts": counts,
+            "files": files_out,
+        }
+
     def enqueue(
         self,
         src_email: str,
@@ -327,6 +377,28 @@ class CrossAccountTransferManager:
                 self._pending_queue.append(job_id)
             self._queue_cond.notify_all()
             self._log("info", f"Tiếp tục chuyển Drive: {job.title}")
+        self._emit_jobs()
+        return True
+
+    def retry_failed(self, job_id: str) -> bool:
+        """Retry failed or incomplete files in an errored cross-account transfer job."""
+        with self._queue_cond:
+            job = self._jobs.get(job_id)
+            if not job or (job.failed_files <= 0 and job.status != "error"):
+                return False
+            job.pause_event.clear()
+            job.cancel_event.clear()
+            job.error_message = ""
+            job.failed_files = 0
+            job.status = "queued"
+            for t in job.tasks:
+                if not t.completed and t.status in ("error", "paused", "cancelled"):
+                    t.status = "pending"
+                    t.error_message = ""
+            if job_id not in self._pending_queue:
+                self._pending_queue.append(job_id)
+            self._queue_cond.notify_all()
+            self._log("info", f"Thử lại chuyển Drive: {job.title}")
         self._emit_jobs()
         return True
 
@@ -636,6 +708,31 @@ class CrossAccountTransferManager:
             self._emit_jobs()
             return
 
+        # Pre-check destination account storage quota before transferring remaining files
+        rem_bytes = sum(max(0, int(t.size or 0)) for t in pending)
+        if rem_bytes > 0:
+            try:
+                about = dst_svc.about().get(fields="storageQuota").execute()
+                sq = (about or {}).get("storageQuota") or {}
+                limit = int(sq.get("limit") or 0)
+                usage = int(sq.get("usage") or 0)
+                if limit > 0:
+                    free_bytes = max(0, limit - usage)
+                    if rem_bytes > free_bytes:
+                        need_gb = rem_bytes / (1024 ** 3)
+                        free_gb = free_bytes / (1024 ** 3)
+                        err_msg = (
+                            f"Tài khoản đích '{job.dst_email}' không đủ dung lượng trống "
+                            f"(cần {need_gb:.2f} GB, chỉ còn {free_gb:.2f} GB)."
+                        )
+                        job.status = "error"
+                        job.error_message = err_msg
+                        self._log("error", err_msg)
+                        self._emit_jobs()
+                        return
+            except Exception:
+                pass
+
         existing_by_dst: dict[str, dict[str, dict[str, Any]]] = {}
         dst_lock = threading.Lock()
         for t in pending:
@@ -733,6 +830,8 @@ class CrossAccountTransferManager:
             if job.notify_on_done:
                 notify_desktop("DriveFlow — Chuyển Drive xong", msg)
         self._emit_jobs()
+        if job.mode == "move" and (job.completed_files > 0 or job.src_folder_ids):
+            self.on_event("explorer_op", {"busy": False, "done": True, "refresh": True, "error": ""})
 
     def _stream_bridge_copy(
         self,

@@ -81,6 +81,7 @@ class AppBridge:
         )
         self._current_exp_folder_id = "root"
         self._current_exp_folder_name = "My Drive"
+        self._os_drop_target: dict[str, str] = {}
         self._notified_update_tag = ""
         self._last_update_check_ts = 0.0
         self._update_check_lock = threading.Lock()
@@ -250,6 +251,7 @@ class AppBridge:
             "exp_view_layout",
             "exp_dual_left_account",
             "exp_dual_right_account",
+            "exp_dual_view_mode",
         }
         changed = False
         for k, v in (patch or {}).items():
@@ -293,7 +295,18 @@ class AppBridge:
         self._manager.clear_logs()
         return {"ok": True}
 
-    def add_links(self, raw_text: str) -> dict[str, Any]:
+    def set_os_drop_target(
+        self, account_email: str = "", folder_id: str = "", folder_name: str = "", layout: str = "single"
+    ) -> dict[str, Any]:
+        self._os_drop_target = {
+            "account_email": account_email or "",
+            "folder_id": folder_id or "",
+            "folder_name": folder_name or "",
+            "layout": layout or "single",
+        }
+        return {"ok": True}
+
+    def add_links(self, raw_text: str, account_email: str = "") -> dict[str, Any]:
         targets = parse_links(raw_text)
         if not targets:
             return {"ok": False, "error": "Không tìm thấy link Google Drive hợp lệ."}
@@ -308,6 +321,7 @@ class AppBridge:
             export_google_docs=bool(self._settings.get("export_google_docs", True)),
             verify_md5=bool(self._settings.get("verify_md5", True)),
             notify_on_done=bool(self._settings.get("notify_on_done", True)),
+            account_email=account_email or "",
         )
         return {"ok": True, "count": len(targets)}
 
@@ -545,7 +559,13 @@ class AppBridge:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_upload_paths(self, paths: list[str], folder_id: str = "", folder_name: str = "") -> dict[str, Any]:
+    def explorer_upload_paths(
+        self,
+        paths: list[str],
+        folder_id: str = "",
+        folder_name: str = "",
+        account_email: str = "",
+    ) -> dict[str, Any]:
         target_id = folder_id or self._current_exp_folder_id or "root"
         if target_id in VIRTUAL_ROOTS:
             return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (Drive của tôi / Shared Drive) trước khi tải lên."}
@@ -566,6 +586,7 @@ class AppBridge:
                 upload_workers=workers,
                 conflict_mode=mode,
                 notify_on_done=notify,
+                account_email=account_email or "",
             )
             return {"ok": True, "count": len(valid)}
 
@@ -575,7 +596,7 @@ class AppBridge:
                 {"busy": True, "message": "🔍 Đang kiểm tra trùng tên trên Google Drive..."},
             )
             try:
-                res = self._uploader.check_conflicts(valid, target_id)
+                res = self._uploader.check_conflicts(valid, target_id, account_email=account_email or "")
             finally:
                 self._emit_to_ui("explorer_op", {"busy": False})
 
@@ -586,6 +607,7 @@ class AppBridge:
                         "paths": valid,
                         "target_folder_id": target_id,
                         "target_folder_name": target_name,
+                        "account_email": account_email or "",
                         **res,
                     },
                 )
@@ -597,6 +619,7 @@ class AppBridge:
                     upload_workers=workers,
                     conflict_mode="skip_same",
                     notify_on_done=notify,
+                    account_email=account_email or "",
                 )
 
         threading.Thread(target=_check_and_prompt, daemon=True).start()
@@ -609,6 +632,7 @@ class AppBridge:
         target_folder_name: str,
         choice: str,
         remember: bool = False,
+        account_email: str = "",
     ) -> dict[str, Any]:
         valid_choices = ("overwrite", "skip_all", "skip_same", "keep_both")
         chosen = choice if choice in valid_choices else "skip_all"
@@ -625,6 +649,7 @@ class AppBridge:
             upload_workers=int(self._settings.get("upload_workers", 4) or 4),
             conflict_mode=chosen,
             notify_on_done=bool(self._settings.get("notify_on_done", True)),
+            account_email=account_email or "",
         )
         return {"ok": True, "choice": chosen, "remembered": bool(remember)}
 
@@ -778,14 +803,14 @@ class AppBridge:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_download_item(self, item_id: str) -> dict[str, Any]:
-        return self.add_links(item_id)
+    def explorer_download_item(self, item_id: str, account_email: str = "") -> dict[str, Any]:
+        return self.add_links(item_id, account_email=account_email)
 
-    def explorer_download_items(self, item_ids: list[str]) -> dict[str, Any]:
+    def explorer_download_items(self, item_ids: list[str], account_email: str = "") -> dict[str, Any]:
         cleaned = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
         if not cleaned:
             return {"ok": False, "error": "Chưa chọn mục nào để tải xuống."}
-        return self.add_links("\n".join(cleaned))
+        return self.add_links("\n".join(cleaned), account_email=account_email)
 
     def perform_update_check(
         self, prefer_r2_only: bool = False, notify_toast: bool = True
@@ -1023,7 +1048,7 @@ class AppBridge:
         threading.Thread(target=_run, daemon=True).start()
         return {"ok": True, "async": True}
 
-    def upload_pick_files(self, folder_id: str, folder_name: str) -> dict[str, Any]:
+    def upload_pick_files(self, folder_id: str, folder_name: str, account_email: str = "") -> dict[str, Any]:
         if not self._window:
             return {"ok": False}
         if (folder_id or "root") in VIRTUAL_ROOTS:
@@ -1031,9 +1056,9 @@ class AppBridge:
         result = self._window.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=True)
         if not result:
             return {"ok": False}
-        return self.explorer_upload_paths(list(result), folder_id, folder_name)
+        return self.explorer_upload_paths(list(result), folder_id, folder_name, account_email=account_email)
 
-    def upload_pick_folder(self, folder_id: str, folder_name: str) -> dict[str, Any]:
+    def upload_pick_folder(self, folder_id: str, folder_name: str, account_email: str = "") -> dict[str, Any]:
         if not self._window:
             return {"ok": False}
         if (folder_id or "root") in VIRTUAL_ROOTS:
@@ -1041,7 +1066,7 @@ class AppBridge:
         result = self._window.create_file_dialog(webview.FOLDER_DIALOG)
         if not result:
             return {"ok": False}
-        return self.explorer_upload_paths(list(result), folder_id, folder_name)
+        return self.explorer_upload_paths(list(result), folder_id, folder_name, account_email=account_email)
 
     def upload_pause(self, job_id: str) -> bool:
         return self._uploader.pause_job(job_id)
@@ -1101,6 +1126,12 @@ class AppBridge:
 
     def transfer_prioritize(self, job_id: str, preempt: bool = False) -> bool:
         return self._transfer.prioritize_job(job_id, preempt=bool(preempt))
+
+    def transfer_retry_failed(self, job_id: str) -> bool:
+        return self._transfer.retry_failed(job_id)
+
+    def transfer_get_job_files(self, job_id: str) -> dict[str, Any]:
+        return self._transfer.get_job_files(job_id)
 
     def transfer_cancel(self, job_id: str) -> bool:
         return self._transfer.cancel_job(job_id)
@@ -1296,7 +1327,16 @@ def main() -> None:
             files = (e.get("dataTransfer") or {}).get("files") or []
             paths = [f.get("pywebviewFullPath") for f in files if f.get("pywebviewFullPath")]
             if paths:
-                bridge.explorer_upload_paths(paths)
+                dt = getattr(bridge, "_os_drop_target", None) or {}
+                if dt.get("layout") == "dual" and dt.get("folder_id"):
+                    bridge.explorer_upload_paths(
+                        paths,
+                        folder_id=dt.get("folder_id", "root"),
+                        folder_name=dt.get("folder_name", "My Drive"),
+                        account_email=dt.get("account_email", ""),
+                    )
+                else:
+                    bridge.explorer_upload_paths(paths)
                 bridge._emit_to_ui("explorer_dropped", {"count": len(paths)})
 
         try:

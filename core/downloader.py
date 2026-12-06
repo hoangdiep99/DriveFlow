@@ -165,6 +165,7 @@ class DownloadJob:
     created_at: float = field(default_factory=time.time)
     selected_ids: Optional[set[str]] = None
     interrupted_by_shutdown: bool = field(default=False, repr=False)
+    account_email: str = ""
     tasks: list[FileTask] = field(default_factory=list, repr=False)
     failed_tasks: list[FileTask] = field(default_factory=list, repr=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -203,6 +204,7 @@ class DownloadJob:
             "duplicate_mode": self.duplicate_mode,
             "export_google_docs": self.export_google_docs,
             "verify_md5": self.verify_md5,
+            "account_email": self.account_email,
         }
 
     def to_history_dict(self) -> dict[str, Any]:
@@ -543,6 +545,7 @@ class DownloadManager:
                     error_message=item.get("error_message", ""),
                     selected_ids=selected_ids,
                     interrupted_by_shutdown=interrupted,
+                    account_email=item.get("account_email") or "",
                     tasks=tasks,
                     failed_tasks=[t for t in tasks if t.status == "error"],
                 )
@@ -630,6 +633,16 @@ class DownloadManager:
             "files": files_out,
         }
 
+    def _token_for(self, account_email: str = "") -> Optional[str]:
+        if account_email and hasattr(self.auth, "get_access_token_for_account"):
+            return self.auth.get_access_token_for_account(account_email)
+        return self.auth.get_access_token()
+
+    def _refresh_for(self, account_email: str = "") -> Optional[str]:
+        if account_email:
+            return self.auth.force_refresh_token(account_email)
+        return self.auth.force_refresh_token()
+
     def enqueue(
         self,
         targets: list[DriveTarget],
@@ -640,6 +653,7 @@ class DownloadManager:
         verify_md5: bool = True,
         notify_on_done: bool = True,
         selected_ids: Optional[set[str]] = None,
+        account_email: str = "",
     ) -> list[dict[str, Any]]:
         added: list[dict[str, Any]] = []
         with self._queue_cond:
@@ -655,6 +669,7 @@ class DownloadManager:
                     verify_md5=verify_md5,
                     notify_on_done=notify_on_done,
                     selected_ids=selected_ids,
+                    account_email=account_email or "",
                     title=f"Đang chuẩn bị ({t.item_id[:8]}...)",
                 )
                 self._jobs[jid] = job
@@ -1014,7 +1029,7 @@ class DownloadManager:
         else:
             job.status = "scanning"
             self._emit_jobs()
-            has_api = bool(self.auth.get_access_token() or api_key)
+            has_api = bool(self._token_for(job.account_email) or api_key)
 
             try:
                 if has_api:
@@ -1274,6 +1289,7 @@ class DownloadManager:
         params: dict[str, Any],
         api_key: str,
         stop_check: Optional[Callable[[], bool]] = None,
+        account_email: str = "",
     ) -> dict[str, Any]:
         """Execute a Drive v3 REST GET using requests.Session with retries, 401 refresh, and IPv4 fallback."""
         sess = self._get_http_session()
@@ -1284,7 +1300,7 @@ class DownloadManager:
             if stop_check and stop_check():
                 raise RuntimeError("Đã dừng quét.")
             try:
-                token = self.auth.get_access_token()
+                token = self._token_for(account_email)
                 headers: dict[str, str] = {}
                 req_params = {k: v for k, v in params.items() if v is not None}
                 if token:
@@ -1294,7 +1310,7 @@ class DownloadManager:
 
                 resp = sess.get(url, headers=headers, params=req_params, timeout=(10, 30))
                 if resp.status_code == 401 and token:
-                    self.auth.force_refresh_token()
+                    self._refresh_for(account_email)
                     raise RuntimeError("HTTP 401 (đang làm mới token)")
                 if resp.status_code in (429, 500, 502, 503, 504):
                     raise RuntimeError(f"HTTP {resp.status_code}")
@@ -1329,6 +1345,7 @@ class DownloadManager:
             },
             api_key,
             stop_check=stop_check,
+            account_email=job.account_email,
         )
         if meta.get("mimeType") == SHORTCUT_MIME:
             target_id = (meta.get("shortcutDetails") or {}).get("targetId")
@@ -1341,6 +1358,7 @@ class DownloadManager:
                     },
                     api_key,
                     stop_check=stop_check,
+                    account_email=job.account_email,
                 )
 
         root_name = sanitize_filename(meta.get("name") or job.target.item_id)
@@ -1384,6 +1402,7 @@ class DownloadManager:
                     },
                     api_key,
                     stop_check=stop_check,
+                    account_email=job.account_email,
                 )
                 page_tasks: list[FileTask] = []
                 for item in resp.get("files", []):
@@ -1660,7 +1679,7 @@ class DownloadManager:
                 if self._is_stopped(job) or range_unsupported.is_set():
                     return False, ""
                 try:
-                    token = self.auth.get_access_token()
+                    token = self._token_for(job.account_email)
                     url, headers, params = self._build_api_download_request(
                         task, token, api_key, acknowledge_abuse=ack_abuse
                     )
@@ -1669,7 +1688,7 @@ class DownloadManager:
 
                     if resp.status_code == 401 and token:
                         resp.close()
-                        self.auth.force_refresh_token()
+                        self._refresh_for(job.account_email)
                         raise RuntimeError("HTTP 401 (đang làm mới token)")
 
                     if resp.status_code == 403 and not ack_abuse:
@@ -1829,7 +1848,7 @@ class DownloadManager:
 
         # Use IDM-style parallel HTTP Range streams for large API-backed files
         if stream_count >= 2 and task.size >= self.MULTISTREAM_MIN_SIZE and not task.export_mime:
-            token = self.auth.get_access_token()
+            token = self._token_for(job.account_email)
             if token or api_key:
                 ms_result = self._download_multistream(job, task, api_key, on_chunk, stream_count)
                 if ms_result is not None:
@@ -1846,7 +1865,7 @@ class DownloadManager:
                 return False, ""
 
             try:
-                token = self.auth.get_access_token()
+                token = self._token_for(job.account_email)
                 headers: dict[str, str] = {}
                 params: dict[str, str] = {}
 
@@ -1890,7 +1909,7 @@ class DownloadManager:
 
                 if resp.status_code == 401 and token:
                     resp.close()
-                    self.auth.force_refresh_token()
+                    self._refresh_for(job.account_email)
                     raise RuntimeError("HTTP 401 (đang làm mới token)")
 
                 if resp.status_code == 403 and (token or api_key) and not ack_abuse:

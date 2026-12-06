@@ -438,6 +438,7 @@ class UploadJob:
     elapsed_sec: float = 0.0
     error_message: str = ""
     interrupted_by_shutdown: bool = field(default=False, repr=False)
+    account_email: str = ""
     tasks: list[UploadFileTask] = field(default_factory=list, repr=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -472,6 +473,7 @@ class UploadJob:
             "local_paths": self.local_paths,
             "upload_workers": self.upload_workers,
             "conflict_mode": self.conflict_mode,
+            "account_email": self.account_email,
         }
 
     def to_history_dict(self) -> dict[str, Any]:
@@ -633,6 +635,7 @@ class UploadManager:
                     elapsed_sec=float(item.get("elapsed_sec") or 0.0),
                     error_message=item.get("error_message") or "",
                     interrupted_by_shutdown=interrupted,
+                    account_email=item.get("account_email") or "",
                     tasks=tasks,
                 )
                 if job.status == "paused":
@@ -700,6 +703,21 @@ class UploadManager:
         with self._lock:
             return [self._jobs[jid].to_dict() for jid in self._job_order if jid in self._jobs]
 
+    def _svc_for(self, account_email: str = "") -> Any:
+        if account_email and hasattr(self.auth, "get_service_for_account"):
+            return self.auth.get_service_for_account(account_email)
+        return self.auth.get_service()
+
+    def _token_for(self, account_email: str = "") -> Optional[str]:
+        if account_email and hasattr(self.auth, "get_access_token_for_account"):
+            return self.auth.get_access_token_for_account(account_email)
+        return self.auth.get_access_token()
+
+    def _refresh_for(self, account_email: str = "") -> Optional[str]:
+        if account_email:
+            return self.auth.force_refresh_token(account_email)
+        return self.auth.force_refresh_token()
+
     def enqueue(
         self,
         local_paths: list[str],
@@ -708,6 +726,7 @@ class UploadManager:
         upload_workers: int = 4,
         conflict_mode: str = "skip_same",
         notify_on_done: bool = True,
+        account_email: str = "",
     ) -> dict[str, Any]:
         jid = uuid.uuid4().hex[:10]
         first_name = Path(local_paths[0]).name if local_paths else "Upload"
@@ -720,6 +739,7 @@ class UploadManager:
             upload_workers=max(1, min(12, int(upload_workers or 4))),
             conflict_mode=conflict_mode,
             notify_on_done=notify_on_done,
+            account_email=account_email or "",
             title=title,
         )
         with self._queue_cond:
@@ -1023,7 +1043,7 @@ class UploadManager:
         return job.cancel_event.is_set() or job.pause_event.is_set()
 
     def _ensure_drive_folder(
-        self, svc: Any, parent_id: str, name: str, cache: dict[tuple[str, str], str]
+        self, svc: Any, parent_id: str, name: str, cache: dict[tuple[str, str], str], account_email: str = ""
     ) -> str:
         key = (parent_id, name)
         if key in cache:
@@ -1061,6 +1081,7 @@ class UploadManager:
             self.on_event(
                 "explorer_item_added",
                 {
+                    "account_email": account_email,
                     "parent_id": parent_id,
                     "item": {
                         "id": fid,
@@ -1135,9 +1156,9 @@ class UploadManager:
                 break
         return files_map, folders_map
 
-    def check_conflicts(self, local_paths: list[str], target_folder_id: str) -> dict[str, Any]:
+    def check_conflicts(self, local_paths: list[str], target_folder_id: str, account_email: str = "") -> dict[str, Any]:
         """Pre-flight scan comparing local files/folders against existing Drive items for overwrite prompts."""
-        svc = self.auth.get_service()
+        svc = self._svc_for(account_email)
         if svc is None:
             return {"ok": False, "error": "Chưa kết nối tài khoản Google Drive."}
 
@@ -1244,7 +1265,7 @@ class UploadManager:
     def _process_job(self, job: UploadJob) -> None:
         start_time = time.time()
         prev_elapsed = job.elapsed_sec
-        svc = self.auth.get_service()
+        svc = self._svc_for(job.account_email)
         if svc is None:
             raise RuntimeError("Chưa kết nối tài khoản Google Drive.")
 
@@ -1270,7 +1291,7 @@ class UploadManager:
                     )
                 elif p.is_dir():
                     root_drive_id = self._ensure_drive_folder(
-                        svc, job.target_folder_id, p.name, folder_cache
+                        svc, job.target_folder_id, p.name, folder_cache, account_email=job.account_email
                     )
                     for dirpath, _, filenames in os.walk(p):
                         if self._is_stopped(job):
@@ -1280,7 +1301,7 @@ class UploadManager:
                         parent_drive_id = root_drive_id
                         for part in rel_parts:
                             parent_drive_id = self._ensure_drive_folder(
-                                svc, parent_drive_id, part, folder_cache
+                                svc, parent_drive_id, part, folder_cache, account_email=job.account_email
                             )
                         for fname in filenames:
                             fpath = cur_dir / fname
@@ -1478,6 +1499,7 @@ class UploadManager:
         resp: Any,
         mime_type: str,
         overwrite_id: Optional[str] = None,
+        account_email: str = "",
     ) -> None:
         """Emit complete Drive item payload to Explorer right as each uploaded file completes."""
         meta: dict[str, Any] = {}
@@ -1493,6 +1515,7 @@ class UploadManager:
         self.on_event(
             "explorer_item_added",
             {
+                "account_email": account_email,
                 "parent_id": task.drive_parent_id,
                 "item": {
                     "id": file_id,
@@ -1574,7 +1597,7 @@ class UploadManager:
             if self._is_stopped(job):
                 return "stopped", ""
             try:
-                token = self.auth.get_access_token()
+                token = self._token_for(job.account_email)
                 if not token:
                     raise RuntimeError("Mất kết nối OAuth token.")
 
@@ -1628,7 +1651,7 @@ class UploadManager:
                             timeout=30,
                         )
                     if init_resp.status_code == 401:
-                        self.auth.force_refresh_token()
+                        self._refresh_for(job.account_email)
                         raise RuntimeError("HTTP 401 (đang làm mới token)")
                     init_resp.raise_for_status()
                     task.session_uri = init_resp.headers["Location"]
@@ -1645,13 +1668,13 @@ class UploadManager:
                     )
                     if put_resp.status_code == 401:
                         task.session_uri = None
-                        self.auth.force_refresh_token()
+                        self._refresh_for(job.account_email)
                         raise RuntimeError("HTTP 401 (đang làm mới token)")
                     put_resp.raise_for_status()
                     task.completed = True
                     task.status = "done"
                     task.overwritten = bool(overwrite_id)
-                    self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id)
+                    self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id, account_email=job.account_email)
                     return "ok", ""
 
                 with open(task.local_path, "rb") as f:
@@ -1711,7 +1734,7 @@ class UploadManager:
                             task.status = "done"
                             task.overwritten = bool(overwrite_id)
                             consecutive_errors = 0
-                            self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id)
+                            self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id, account_email=job.account_email)
                             return "ok", ""
 
                         if put_resp.status_code == 308:
@@ -1735,7 +1758,7 @@ class UploadManager:
                             on_task_chunk(-stream.bytes_reported, counted_for_speed=False)
 
                         if put_resp.status_code == 401:
-                            self.auth.force_refresh_token()
+                            self._refresh_for(job.account_email)
                             needs_offset_sync = True
                             raise RuntimeError("HTTP 401 (đang làm mới token và tiếp tục)")
                         if put_resp.status_code in (404, 410):

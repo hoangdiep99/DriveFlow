@@ -46,10 +46,16 @@ let lastAuthEmail = "";
 let savedAccounts = [];
 let expLayoutMode = "single"; // "single" | "dual"
 const dualState = {
-  left: { email: "", stack: [{ id: "root", name: "My Drive" }], items: [], selectedIds: new Set(), anchorId: null, query: "" },
-  right: { email: "", stack: [{ id: "root", name: "My Drive" }], items: [], selectedIds: new Set(), anchorId: null, query: "" },
+  left: { email: "", stack: [{ id: "root", name: "My Drive" }], items: [], selectedIds: new Set(), anchorId: null, query: "", quotaInfo: null },
+  right: { email: "", stack: [{ id: "root", name: "My Drive" }], items: [], selectedIds: new Set(), anchorId: null, query: "", quotaInfo: null },
 };
+let activeDualPane = "left";
+let dualViewMode = "list"; // "list" | "grid"
+let lastOsDropTargetKey = "";
 let lastTransferJobsSig = "";
+let latestTransferJobsMap = {};
+let expandedTransferJobIds = new Set();
+let transferJobDrawerState = {};
 let lastUploadDoneCount = 0;
 let lastJobsSig = "";
 let lastUploadJobsSig = "";
@@ -556,6 +562,8 @@ function getJobFileBadge(st) {
       return { cls: "downloading", label: "↻ Đang tải" };
     case "uploading":
       return { cls: "downloading", label: "↑ Đang up" };
+    case "transferring":
+      return { cls: "downloading", label: "⇄ Đang chuyển" };
     case "skipped":
       return { cls: "skipped", label: "⏭ Đã có" };
     case "error":
@@ -661,9 +669,14 @@ function renderTransferDrawerContents(drawerId, stateMap, jobId, opts) {
         badgeLabel = `${f.status === "uploading" ? "↑" : "↻"} ${pct}%`;
         sizeStr = `${formatBytes(doneBytes)} / ${formatBytes(f.size)}`;
       }
+      const methodBadge =
+        f.status === "done" && f.method
+          ? `<span class="transfer-method-badge">${f.method === "server_copy" ? "⚡ Server" : "🌊 Luồng"}</span>`
+          : "";
       return `
         <div class="job-file-row" title="${escapeHtml(f.error || f.rel || f.name)}">
           <span class="job-file-badge ${badgeCls}">${badgeLabel}</span>
+          ${methodBadge}
           <span class="job-file-rel">${escapeHtml(f.rel || f.name)}</span>
           <span class="job-file-size">${sizeStr}</span>
         </div>
@@ -1075,8 +1088,10 @@ async function init() {
   if (currentSettings.exp_sort_by) expSortBy = currentSettings.exp_sort_by;
   if (currentSettings.exp_sort_dir) expSortDir = currentSettings.exp_sort_dir;
   if (currentSettings.exp_view_layout === "dual") expLayoutMode = "dual";
+  if (currentSettings.exp_dual_view_mode === "grid") dualViewMode = "grid";
   if (currentSettings.exp_dual_left_account) dualState.left.email = currentSettings.exp_dual_left_account;
   if (currentSettings.exp_dual_right_account) dualState.right.email = currentSettings.exp_dual_right_account;
+  syncDualViewModeBtn();
   updateSortViewMenus();
   if (currentSettings.upload_panel_height) {
     const h = Math.max(110, Math.min(600, Number(currentSettings.upload_panel_height)));
@@ -2337,10 +2352,15 @@ window.addEventListener(
       (id) => $(id) && !$(id).classList.contains("hidden")
     );
     if (hasOpenModal) return;
-    if (expLayoutMode === "dual") return;
-
     const activeEl = document.activeElement;
     const isTypingInInput = activeEl && ["INPUT", "SELECT", "TEXTAREA"].includes(activeEl.tagName);
+
+    if (expLayoutMode === "dual") {
+      if (typeof handleDualExplorerKeydown === "function") {
+        handleDualExplorerKeydown(e, isTypingInInput, isF2);
+      }
+      return;
+    }
 
     if (isF2) {
       if (isTypingInInput) return;
@@ -2528,9 +2548,16 @@ $("lbNextBtn")?.addEventListener("click", () => stepLightbox(1));
 $("lbZoomInBtn")?.addEventListener("click", () => setLightboxZoom(lbZoom * 1.25));
 $("lbZoomOutBtn")?.addEventListener("click", () => setLightboxZoom(lbZoom / 1.25));
 $("lbZoomResetBtn")?.addEventListener("click", () => setLightboxZoom(1));
-$("lbDownloadBtn")?.addEventListener("click", () => {
+$("lbDownloadBtn")?.addEventListener("click", async () => {
   const cur = lbItems[lbIndex];
-  if (cur) window.downloadExpItem(cur.id);
+  if (!cur) return;
+  if (lbAccountEmail) {
+    const res = await window.pywebview.api.explorer_download_item(cur.id, lbAccountEmail);
+    if (res && !res.ok && res.error) { alert(res.error); return; }
+    document.querySelector('.mode-tab[data-tab="download"]').click();
+  } else {
+    window.downloadExpItem(cur.id);
+  }
 });
 $("lbShareBtn")?.addEventListener("click", async () => {
   const cur = lbItems[lbIndex];
@@ -3609,7 +3636,8 @@ async function resolveUploadConflictChoice(choice) {
     data.target_folder_id || "root",
     data.target_folder_name || "My Drive",
     choice,
-    remember
+    remember,
+    data.account_email || ""
   );
 }
 
@@ -3987,6 +4015,7 @@ const DUAL_DOM = {
     crumbs: "dualLeftCrumbs",
     search: "dualLeftSearch",
     mkdir: "dualLeftMkdirBtn",
+    upload: "dualLeftUploadBtn",
     refresh: "dualLeftRefreshBtn",
     list: "dualLeftList",
   },
@@ -3999,10 +4028,43 @@ const DUAL_DOM = {
     crumbs: "dualRightCrumbs",
     search: "dualRightSearch",
     mkdir: "dualRightMkdirBtn",
+    upload: "dualRightUploadBtn",
     refresh: "dualRightRefreshBtn",
     list: "dualRightList",
   },
 };
+
+function syncDualViewModeBtn() {
+  const btn = $("dualViewModeBtn");
+  if (btn) {
+    btn.textContent = dualViewMode === "grid" ? "☰ Danh sách" : "⊞ Dạng lưới";
+  }
+}
+
+function setActiveDualPane(side) {
+  activeDualPane = side === "right" ? "right" : "left";
+  $("dualPaneLeft")?.classList.toggle("active-pane", activeDualPane === "left");
+  $("dualPaneRight")?.classList.toggle("active-pane", activeDualPane === "right");
+}
+
+function updateOsDropTarget(side = "", force = false) {
+  if (!window.pywebview?.api?.set_os_drop_target) return;
+  let email = "";
+  let fid = "";
+  let fname = "";
+  const layout = expLayoutMode === "dual" && side ? "dual" : "single";
+  if (layout === "dual" && dualState[side]) {
+    const st = dualState[side];
+    const cur = st.stack[st.stack.length - 1] || { id: "root", name: "My Drive" };
+    email = st.email || "";
+    fid = cur.id || "root";
+    fname = cur.name || "My Drive";
+  }
+  const key = `${layout}|${email}|${fid}`;
+  if (!force && key === lastOsDropTargetKey) return;
+  lastOsDropTargetKey = key;
+  window.pywebview.api.set_os_drop_target(email, fid, fname, layout).catch(() => {});
+}
 
 function dualGetSortedItems(items) {
   const arr = [...(items || [])];
@@ -4082,11 +4144,16 @@ function applyExplorerLayout(mode, save = true) {
   }
 
   if (expLayoutMode === "dual") {
+    setActiveDualPane(activeDualPane);
+    syncDualViewModeBtn();
     initDualExplorer(false);
-  } else if (!expTreeLoaded) {
-    initExplorerTreeAndQuota();
-    const cur = expStack[expStack.length - 1] || { id: "root", name: "My Drive" };
-    loadExplorer(cur.id, $("expSearchInput")?.value.trim() || "");
+  } else {
+    updateOsDropTarget("", true);
+    if (!expTreeLoaded) {
+      initExplorerTreeAndQuota();
+      const cur = expStack[expStack.length - 1] || { id: "root", name: "My Drive" };
+      loadExplorer(cur.id, $("expSearchInput")?.value.trim() || "");
+    }
   }
 }
 
@@ -4130,19 +4197,35 @@ function renderDualPane(side) {
   const listEl = $(dom.list);
   if (!listEl) return;
 
+  listEl.className = `explorer-content dual-list ${dualViewMode === "grid" ? "view-grid" : "view-list"}`;
   renderDualBreadcrumbs(side);
   const upBtn = $(dom.up);
   if (upBtn) upBtn.disabled = !st.stack || st.stack.length <= 1;
 
   if (!st.email) {
-    listEl.innerHTML = `<div class="empty-state">Hãy kết nối ít nhất 1 tài khoản Google Drive ở góc trên bên phải (hoặc bấm "+ Thêm tài khoản khác").</div>`;
+    listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Hãy kết nối ít nhất 1 tài khoản Google Drive ở góc trên bên phải (hoặc bấm "+ Thêm tài khoản khác").</div>`;
     return;
   }
 
   const visible = getDualVisibleSortedItems(side);
   if (!visible.length) {
-    const msg = st.query ? "Không có mục nào khớp bộ lọc." : "Thư mục trống.";
-    listEl.innerHTML = `<div class="empty-state">${msg}</div>`;
+    const msg = st.query ? "Không có mục nào khớp bộ lọc." : "Thư mục trống. Kéo thả file từ máy hoặc bấm ↑ để tải lên.";
+    listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">${msg}</div>`;
+    return;
+  }
+
+  if (dualViewMode === "grid") {
+    listEl.innerHTML = visible
+      .map((it) => {
+        const sel = st.selectedIds.has(it.id) ? "selected" : "";
+        const tip = it.is_folder ? it.name : `${it.name}\n${formatBytes(it.size || 0)}`;
+        return `
+          <div class="exp-item exp-grid-item ${sel}" data-id="${escapeHtml(it.id)}" draggable="true" title="${escapeHtml(tip)}">
+            <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
+            <div class="exp-item-name">${escapeHtml(it.name)}</div>
+          </div>`;
+      })
+      .join("");
     return;
   }
 
@@ -4174,6 +4257,7 @@ async function loadDualPane(side) {
   const dom = DUAL_DOM[side];
   if (!st.email) {
     st.items = [];
+    st.quotaInfo = null;
     st.loaded = true;
     if ($(dom.quota)) $(dom.quota).textContent = "Chưa kết nối";
     renderDualPane(side);
@@ -4183,7 +4267,7 @@ async function loadDualPane(side) {
   const cur = st.stack[st.stack.length - 1] || { id: "root", name: "My Drive" };
   const listEl = $(dom.list);
   if (listEl && !st.items.length) {
-    listEl.innerHTML = `<div class="empty-state">Đang tải danh sách...</div>`;
+    listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách...</div>`;
   }
 
   const [quotaRes, listRes] = await Promise.all([
@@ -4192,6 +4276,7 @@ async function loadDualPane(side) {
   ]);
 
   const q = quotaRes && quotaRes.ok ? (quotaRes.info || quotaRes.quota) : null;
+  st.quotaInfo = q || null;
   if (q && $(dom.quota)) {
     const freeBytes = Number(q.free_bytes ?? q.free ?? 0);
     const limitBytes = Number(q.limit || 0);
@@ -4213,7 +4298,7 @@ async function loadDualPane(side) {
     renderDualPane(side);
   } else if (listEl) {
     const err = listRes?.error || "Không thể tải danh sách Drive.";
-    listEl.innerHTML = `<div class="empty-state">${escapeHtml(err)}</div>`;
+    listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">${escapeHtml(err)}</div>`;
   }
 }
 
@@ -4273,6 +4358,20 @@ async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = 
   const items = chosenIds.map((id) => byId.get(id)).filter(Boolean);
   if (!items.length) return;
 
+  // Quick pre-check known file bytes against destination free quota
+  const dstLimit = Number(dst.quotaInfo?.limit || 0);
+  const dstFree = Number(dst.quotaInfo?.free_bytes ?? dst.quotaInfo?.free ?? 0);
+  const knownBytes = items.reduce((acc, it) => acc + (it.is_folder ? 0 : Number(it.size || 0)), 0);
+  if (dstLimit > 0 && knownBytes > 0 && knownBytes > dstFree) {
+    if (
+      !confirm(
+        `⚠️ Cảnh báo dung lượng: Các file đã chọn (${formatBytes(knownBytes)}) vượt quá dung lượng trống bên ${dst.email} (${formatBytes(dstFree)}).\nBạn vẫn muốn tiếp tục?`
+      )
+    ) {
+      return;
+    }
+  }
+
   const dstCur = dst.stack[dst.stack.length - 1] || { id: "root", name: "My Drive" };
   const conflictMode = $("dualConflictSelect")?.value || "skip";
   if (
@@ -4300,15 +4399,270 @@ async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = 
   }
 }
 
+async function dualMkdirInPane(side) {
+  const st = dualState[side];
+  if (!st.email) return;
+  const name = await openExpNameModal({
+    title: "Tạo thư mục mới",
+    label: `Tạo trong '${st.stack[st.stack.length - 1]?.name || "My Drive"}' (${st.email}):`,
+    initialValue: "",
+    confirmLabel: "Tạo thư mục",
+  });
+  if (!name) return;
+  const cur = st.stack[st.stack.length - 1] || { id: "root", name: "My Drive" };
+  const res = await window.pywebview.api.explorer_mkdir(cur.id, name, st.email);
+  if (res && res.ok) {
+    if (res.folder) {
+      st.items.push(res.folder);
+      st.selectedIds = new Set([res.folder.id]);
+      renderDualPane(side);
+    }
+    loadDualPane(side);
+  } else if (res && res.error) {
+    alert(res.error);
+  }
+}
+
+async function dualUploadFilesToPane(side, isFolder = false) {
+  const st = dualState[side];
+  if (!st.email) {
+    alert("Vui lòng chọn tài khoản Google Drive cho khung này.");
+    return;
+  }
+  const cur = st.stack[st.stack.length - 1] || { id: "root", name: "My Drive" };
+  const api = window.pywebview.api;
+  const res = isFolder
+    ? await api.upload_pick_folder(cur.id, cur.name, st.email)
+    : await api.upload_pick_files(cur.id, cur.name, st.email);
+  if (res && !res.ok && res.error) alert(res.error);
+}
+
+async function dualShareItem(side, item) {
+  const st = dualState[side];
+  if (!item || !st.email) return;
+  const res = await window.pywebview.api.explorer_share(item.id, st.email);
+  if (res && res.ok) {
+    alert(`Đã tạo & copy link share:\n${res.link}`);
+  } else {
+    alert(res?.error || "Không thể lấy link share.");
+  }
+}
+
+async function dualDownloadSelected(side, fallbackItem = null) {
+  const st = dualState[side];
+  if (!st.email) return;
+  const ids = st.selectedIds.size > 0 ? Array.from(st.selectedIds) : fallbackItem ? [fallbackItem.id] : [];
+  if (!ids.length) return;
+  const res = await window.pywebview.api.explorer_download_items(ids, st.email);
+  if (res && !res.ok && res.error) {
+    alert(res.error);
+    return;
+  }
+  document.querySelector('.mode-tab[data-tab="download"]')?.click();
+}
+
+async function dualRenameItem(side, item) {
+  const st = dualState[side];
+  if (!item || !st.email) return;
+  const next = await openExpNameModal({
+    title: "Đổi tên",
+    label: "Nhập tên mới:",
+    initialValue: item.name,
+    selectStem: !item.is_folder,
+    confirmLabel: "Lưu tên mới",
+  });
+  if (!next || next === item.name) return;
+  const res = await window.pywebview.api.explorer_rename(item.id, next, st.email);
+  if (res && res.ok) {
+    st.items = st.items.map((x) => (x.id === item.id ? { ...x, name: next } : x));
+    renderDualPane(side);
+    loadDualPane(side);
+  } else {
+    alert(res?.error || "Không thể đổi tên.");
+  }
+}
+
+async function dualTrashSelected(side, fallbackItem = null) {
+  const st = dualState[side];
+  if (!st.email) return;
+  const ids = st.selectedIds.size > 0 ? Array.from(st.selectedIds) : fallbackItem ? [fallbackItem.id] : [];
+  if (!ids.length) return;
+  const label = ids.length === 1 ? `'${(st.items.find((x) => x.id === ids[0]) || fallbackItem)?.name || ""}'` : `${ids.length} mục đã chọn`;
+  if (!confirm(`Chuyển ${label} (${st.email}) vào thùng rác Drive?`)) return;
+  st.selectedIds.clear();
+  syncDualPaneSelectionClasses(side);
+  await window.pywebview.api.explorer_trash_many(ids, st.email);
+}
+
+function dualOpenItem(side, item) {
+  const st = dualState[side];
+  const dom = DUAL_DOM[side];
+  if (!item) return;
+  if (item.is_folder) {
+    st.stack.push({ id: item.id, name: item.name });
+    st.selectedIds.clear();
+    st.anchorId = null;
+    st.query = "";
+    if ($(dom.search)) $(dom.search).value = "";
+    loadDualPane(side);
+  } else if (item.thumbnailLink) {
+    openStudioLightbox(item, getDualVisibleSortedItems(side), st.email);
+  }
+}
+
+function showDualItemContextMenu(side, x, y, item) {
+  if (!item) return;
+  const menu = $("expContextMenu");
+  const st = dualState[side];
+  const otherSide = side === "left" ? "right" : "left";
+  const selectedCount = st.selectedIds.size > 0 ? st.selectedIds.size : 1;
+  const suffix = selectedCount > 1 ? ` (${selectedCount} mục)` : "";
+  const transferDirCopy = side === "left" ? `→ Chép sang khung Phải${suffix}` : `← Chép sang khung Trái${suffix}`;
+  const transferDirMove = side === "left" ? `⇉ Chuyển sang khung Phải${suffix}` : `⇇ Chuyển sang khung Trái${suffix}`;
+  const openLabel = item.is_folder ? "📂 Mở thư mục" : item.thumbnailLink ? "🖼 Xem ảnh Studio" : "📄 Mở";
+
+  menu.innerHTML = `
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>` : ""}
+    <button class="ctx-item" id="ctxDualCopyOther"><span>${transferDirCopy}</span></button>
+    <button class="ctx-item" id="ctxDualMoveOther"><span>${transferDirMove}</span></button>
+    <div class="exp-menu-sep"></div>
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualShare"><span>🔗 Lấy link share</span></button>` : ""}
+    <button class="ctx-item" id="ctxDualDownload"><span>↓ Tải về máy${suffix}</span></button>
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualRename"><span>✎ Đổi tên</span><span class="ctx-shortcut">F2</span></button>` : ""}
+    <button class="ctx-item danger" id="ctxDualTrash"><span>🗑 Xoá vào thùng rác${suffix}</span><span class="ctx-shortcut">Del</span></button>
+  `;
+  positionContextMenu(menu, x, y);
+
+  if ($("ctxDualOpen")) $("ctxDualOpen").onclick = () => { hideContextMenu(); dualOpenItem(side, item); };
+  $("ctxDualCopyOther").onclick = () => { hideContextMenu(); startDualTransfer(side, otherSide, "copy"); };
+  $("ctxDualMoveOther").onclick = () => { hideContextMenu(); startDualTransfer(side, otherSide, "move"); };
+  if ($("ctxDualShare")) $("ctxDualShare").onclick = () => { hideContextMenu(); dualShareItem(side, item); };
+  $("ctxDualDownload").onclick = () => { hideContextMenu(); dualDownloadSelected(side, item); };
+  if ($("ctxDualRename")) $("ctxDualRename").onclick = () => { hideContextMenu(); dualRenameItem(side, item); };
+  $("ctxDualTrash").onclick = () => { hideContextMenu(); dualTrashSelected(side, item); };
+}
+
+function showDualBlankContextMenu(side, x, y) {
+  const menu = $("expContextMenu");
+  const st = dualState[side];
+  if (!st.email) return;
+  const cur = st.stack[st.stack.length - 1] || { id: "root", name: "My Drive" };
+  menu.innerHTML = `
+    <button class="ctx-item" id="ctxDualMkdir"><span>📁 Tạo thư mục mới</span></button>
+    <button class="ctx-item" id="ctxDualUpFiles"><span>↑ Tải file lên khung này</span></button>
+    <button class="ctx-item" id="ctxDualUpFolder"><span>📁 Tải thư mục lên khung này</span></button>
+    <div class="exp-menu-sep"></div>
+    <button class="ctx-item" id="ctxDualShareCur"><span>🔗 Lấy link share thư mục này</span></button>
+    <button class="ctx-item" id="ctxDualRefresh"><span>↻ Làm mới</span><span class="ctx-shortcut">F5</span></button>
+  `;
+  positionContextMenu(menu, x, y);
+
+  $("ctxDualMkdir").onclick = () => { hideContextMenu(); dualMkdirInPane(side); };
+  $("ctxDualUpFiles").onclick = () => { hideContextMenu(); dualUploadFilesToPane(side, false); };
+  $("ctxDualUpFolder").onclick = () => { hideContextMenu(); dualUploadFilesToPane(side, true); };
+  $("ctxDualShareCur").onclick = () => { hideContextMenu(); dualShareItem(side, { id: cur.id, name: cur.name }); };
+  $("ctxDualRefresh").onclick = () => { hideContextMenu(); loadDualPane(side); };
+}
+
+function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
+  const side = activeDualPane || "left";
+  const st = dualState[side];
+  if (!st) return;
+  const visible = getDualVisibleSortedItems(side);
+  const firstId = st.anchorId && st.selectedIds.has(st.anchorId) ? st.anchorId : Array.from(st.selectedIds)[0];
+  const firstItem = firstId ? st.items.find((x) => x.id === firstId) : null;
+
+  if (isF2) {
+    if (isTypingInInput) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (firstItem) dualRenameItem(side, firstItem);
+    return;
+  }
+  if (isTypingInInput) return;
+
+  const key = e.key;
+  const ctrl = e.ctrlKey || e.metaKey;
+
+  if (key === "Tab" && !ctrl && !e.altKey) {
+    e.preventDefault();
+    setActiveDualPane(side === "left" ? "right" : "left");
+  } else if (ctrl && key.toLowerCase() === "a") {
+    e.preventDefault();
+    st.selectedIds = new Set(visible.map((x) => x.id));
+    st.anchorId = visible[0]?.id || null;
+    syncDualPaneSelectionClasses(side);
+  } else if (key === "Delete" && (st.selectedIds.size > 0 || firstItem)) {
+    e.preventDefault();
+    dualTrashSelected(side, firstItem);
+  } else if (key === "Enter" && firstItem) {
+    e.preventDefault();
+    dualOpenItem(side, firstItem);
+  } else if (key === " " && firstItem) {
+    e.preventDefault();
+    if (firstItem.thumbnailLink) openStudioLightbox(firstItem, visible, st.email);
+    else dualOpenItem(side, firstItem);
+  } else if (key === "Escape") {
+    st.selectedIds.clear();
+    st.anchorId = null;
+    hideContextMenu();
+    syncDualPaneSelectionClasses(side);
+  } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(key) && visible.length > 0) {
+    e.preventDefault();
+    const listEl = $(DUAL_DOM[side].list);
+    let cols = 1;
+    if (dualViewMode === "grid" && listEl) {
+      const domItems = listEl.querySelectorAll(".exp-item");
+      if (domItems.length >= 2) {
+        const top0 = Math.round(domItems[0].getBoundingClientRect().top);
+        cols = 0;
+        for (const el of domItems) {
+          if (Math.abs(Math.round(el.getBoundingClientRect().top) - top0) <= 6) cols++;
+          else break;
+        }
+        cols = Math.max(1, cols);
+      }
+    }
+    const curIdx = firstId ? visible.findIndex((x) => x.id === firstId) : -1;
+    let nextIdx = curIdx < 0 ? 0 : curIdx;
+    if (curIdx >= 0) {
+      if (key === "ArrowLeft") nextIdx = Math.max(0, curIdx - 1);
+      else if (key === "ArrowRight") nextIdx = Math.min(visible.length - 1, curIdx + 1);
+      else if (key === "ArrowUp") nextIdx = Math.max(0, curIdx - cols);
+      else if (key === "ArrowDown") nextIdx = Math.min(visible.length - 1, curIdx + cols);
+    }
+    const target = visible[nextIdx];
+    if (!target) return;
+    if (e.shiftKey && st.anchorId) {
+      const aIdx = visible.findIndex((x) => x.id === st.anchorId);
+      if (aIdx >= 0) {
+        if (!ctrl) st.selectedIds.clear();
+        const lo = Math.min(aIdx, nextIdx);
+        const hi = Math.max(aIdx, nextIdx);
+        for (let i = lo; i <= hi; i++) st.selectedIds.add(visible[i].id);
+      }
+    } else {
+      st.selectedIds.clear();
+      st.selectedIds.add(target.id);
+      st.anchorId = target.id;
+    }
+    syncDualPaneSelectionClasses(side);
+    listEl?.querySelector(`.exp-item[data-id="${target.id}"]`)?.scrollIntoView({ block: "nearest" });
+  }
+}
+
 ["left", "right"].forEach((side) => {
   const dom = DUAL_DOM[side];
   const otherSide = side === "left" ? "right" : "left";
+
+  $(dom.pane)?.addEventListener("mousedown", () => setActiveDualPane(side));
 
   $(dom.select)?.addEventListener("change", () => {
     const nextEmail = $(dom.select).value || "";
     dualState[side].email = nextEmail;
     dualState[side].stack = [{ id: "root", name: "My Drive" }];
     dualState[side].items = [];
+    dualState[side].quotaInfo = null;
     dualState[side].selectedIds.clear();
     dualState[side].anchorId = null;
     dualState[side].query = "";
@@ -4322,12 +4676,14 @@ async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = 
   });
 
   $(dom.home)?.addEventListener("click", () => {
+    setActiveDualPane(side);
     dualState[side].stack = [{ id: "root", name: "My Drive" }];
     dualState[side].selectedIds.clear();
     loadDualPane(side);
   });
 
   $(dom.up)?.addEventListener("click", () => {
+    setActiveDualPane(side);
     if (dualState[side].stack.length > 1) {
       dualState[side].stack.pop();
       dualState[side].selectedIds.clear();
@@ -4340,40 +4696,32 @@ async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = 
     renderDualPane(side);
   });
 
-  $(dom.refresh)?.addEventListener("click", () => loadDualPane(side));
+  $(dom.refresh)?.addEventListener("click", () => {
+    setActiveDualPane(side);
+    loadDualPane(side);
+  });
 
-  $(dom.mkdir)?.addEventListener("click", async () => {
-    const st = dualState[side];
-    if (!st.email) return;
-    const name = await openExpNameModal({
-      title: "Tạo thư mục mới",
-      label: `Tạo trong '${st.stack[st.stack.length - 1]?.name || "My Drive"}' (${st.email}):`,
-      initialValue: "",
-      confirmLabel: "Tạo thư mục",
-    });
-    if (!name) return;
-    const cur = st.stack[st.stack.length - 1] || { id: "root", name: "My Drive" };
-    const res = await window.pywebview.api.explorer_mkdir(cur.id, name, st.email);
-    if (res && res.ok) {
-      if (res.folder) {
-        st.items.push(res.folder);
-        st.selectedIds = new Set([res.folder.id]);
-        renderDualPane(side);
-      }
-      loadDualPane(side);
-    } else if (res && res.error) {
-      alert(res.error);
-    }
+  $(dom.mkdir)?.addEventListener("click", () => {
+    setActiveDualPane(side);
+    dualMkdirInPane(side);
+  });
+
+  $(dom.upload)?.addEventListener("click", () => {
+    setActiveDualPane(side);
+    dualUploadFilesToPane(side, false);
   });
 
   const listEl = $(dom.list);
   listEl?.addEventListener("click", (e) => {
+    setActiveDualPane(side);
+    hideContextMenu();
     const row = e.target.closest(".exp-item");
     if (!row) {
       dualState[side].selectedIds.clear();
       syncDualPaneSelectionClasses(side);
       return;
     }
+    e.stopPropagation();
     const st = dualState[side];
     const id = row.dataset.id;
     const ctrl = e.ctrlKey || e.metaKey;
@@ -4404,15 +4752,27 @@ async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = 
     if (!row) return;
     const st = dualState[side];
     const item = st.items.find((x) => x.id === row.dataset.id);
-    if (!item) return;
-    if (item.is_folder) {
-      st.stack.push({ id: item.id, name: item.name });
-      st.selectedIds.clear();
-      st.query = "";
-      if ($(dom.search)) $(dom.search).value = "";
-      loadDualPane(side);
-    } else if (item.thumbnailLink) {
-      openStudioLightbox(item, getDualVisibleSortedItems(side), st.email);
+    if (item) dualOpenItem(side, item);
+  });
+
+  listEl?.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setActiveDualPane(side);
+    const st = dualState[side];
+    const row = e.target.closest(".exp-item");
+    if (row) {
+      const id = row.dataset.id;
+      if (!st.selectedIds.has(id)) {
+        st.selectedIds.clear();
+        st.selectedIds.add(id);
+        st.anchorId = id;
+        syncDualPaneSelectionClasses(side);
+      }
+      const item = st.items.find((x) => x.id === id);
+      if (item) showDualItemContextMenu(side, e.clientX, e.clientY, item);
+    } else {
+      showDualBlankContextMenu(side, e.clientX, e.clientY);
     }
   });
 
@@ -4435,14 +4795,25 @@ async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = 
   });
 
   const paneEl = $(dom.pane);
-  paneEl?.addEventListener("dragover", (e) => {
-    if (e.dataTransfer?.types?.includes("application/x-driveflow-dual")) {
-      e.preventDefault();
+  paneEl?.addEventListener("dragenter", (e) => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (types.includes("application/x-driveflow-dual") || types.includes("Files")) {
       paneEl.classList.add("drag-over");
+      if (types.includes("Files")) updateOsDropTarget(side);
     }
   });
-  paneEl?.addEventListener("dragleave", () => {
-    paneEl.classList.remove("drag-over");
+  paneEl?.addEventListener("dragover", (e) => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (types.includes("application/x-driveflow-dual") || types.includes("Files")) {
+      e.preventDefault();
+      paneEl.classList.add("drag-over");
+      if (types.includes("Files")) updateOsDropTarget(side);
+    }
+  });
+  paneEl?.addEventListener("dragleave", (e) => {
+    if (!paneEl.contains(e.relatedTarget)) {
+      paneEl.classList.remove("drag-over");
+    }
   });
   paneEl?.addEventListener("drop", (e) => {
     paneEl.classList.remove("drag-over");
@@ -4458,6 +4829,14 @@ async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = 
       }
     } catch (_) {}
   });
+});
+
+$("dualViewModeBtn")?.addEventListener("click", () => {
+  dualViewMode = dualViewMode === "grid" ? "list" : "grid";
+  syncDualViewModeBtn();
+  persistUiState({ exp_dual_view_mode: dualViewMode });
+  renderDualPane("left");
+  renderDualPane("right");
 });
 
 $("dualCopyL2RBtn")?.addEventListener("click", () => startDualTransfer("left", "right", "copy"));
@@ -4501,7 +4880,80 @@ window.pauseTransfer = async (id) => window.pywebview.api.transfer_pause(id);
 window.resumeTransfer = async (id) => window.pywebview.api.transfer_resume(id);
 window.prioritizeTransfer = async (id, preempt = false) =>
   window.pywebview.api.transfer_prioritize(id, Boolean(preempt));
+window.retryTransfer = async (id) => window.pywebview.api.transfer_retry_failed(id);
 window.cancelTransfer = async (id) => window.pywebview.api.transfer_cancel(id);
+
+const TRANSFER_DRAWER_OPTS = {
+  activeKey: "transferring",
+  activeLabel: "Đang chuyển",
+  folderBtnLabel: "☁ Mở thư mục đích",
+  folderFn: "openTransferDestFolder",
+  loadMoreFn: "loadMoreTransferJobFiles",
+  byteField: "transferred",
+  scanningText: "Đang lập chỉ mục cây thư mục nguồn...",
+};
+
+function renderTransferJobDrawerContents(jobId) {
+  renderTransferDrawerContents(`tr-drawer-${jobId}`, transferJobDrawerState, jobId, TRANSFER_DRAWER_OPTS);
+}
+
+async function refreshTransferJobDrawer(jobId, force = false) {
+  if (!expandedTransferJobIds.has(jobId)) return;
+  if (!transferJobDrawerState[jobId]) {
+    transferJobDrawerState[jobId] = { filter: "all", query: "", limit: 150, data: null, lastFetchAt: 0 };
+  }
+  const st = transferJobDrawerState[jobId];
+  const now = Date.now();
+  if (!force && now - st.lastFetchAt < 900) return;
+  st.lastFetchAt = now;
+  const drawer = document.getElementById(`tr-drawer-${jobId}`);
+  if (drawer && !st.data) {
+    drawer.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:4px 2px;">Đang tải danh sách file...</div>`;
+  }
+  try {
+    const res = await window.pywebview.api.transfer_get_job_files(jobId);
+    if (res && res.ok && expandedTransferJobIds.has(jobId)) {
+      st.data = res;
+      renderTransferJobDrawerContents(jobId);
+    }
+  } catch (_) {}
+}
+
+window.toggleTransferJobExpand = (jobId) => {
+  const card = document.querySelector(`.job-item[data-transfer-job-id="${jobId}"]`);
+  const drawer = document.getElementById(`tr-drawer-${jobId}`);
+  if (expandedTransferJobIds.has(jobId)) {
+    expandedTransferJobIds.delete(jobId);
+    if (card) card.classList.remove("expanded");
+    if (drawer) drawer.classList.add("hidden");
+  } else {
+    expandedTransferJobIds.add(jobId);
+    if (card) card.classList.add("expanded");
+    if (drawer) drawer.classList.remove("hidden");
+    refreshTransferJobDrawer(jobId, true);
+  }
+};
+
+window.loadMoreTransferJobFiles = (jobId) => {
+  if (!transferJobDrawerState[jobId]) return;
+  transferJobDrawerState[jobId].limit = (transferJobDrawerState[jobId].limit || 150) + 200;
+  renderTransferJobDrawerContents(jobId);
+};
+
+window.openTransferDestFolder = (jobId) => {
+  const job = latestTransferJobsMap[jobId];
+  if (!job) return;
+  const dstEmail = job.dst_email || "";
+  const targetId = job.dst_folder_id || "root";
+  const targetName = job.dst_folder_name || "My Drive";
+  if (expLayoutMode !== "dual") applyExplorerLayout("dual", true);
+  const pane = dualState.right.email === dstEmail ? "right" : dualState.left.email === dstEmail ? "left" : "right";
+  dualState[pane].email = dstEmail;
+  dualState[pane].stack = targetId === "root" ? [{ id: "root", name: "My Drive" }] : [{ id: "root", name: "My Drive" }, { id: targetId, name: targetName }];
+  syncDualAccountSelects();
+  switchTab("explorer", true);
+  loadDualPane(pane);
+};
 
 $("clearTransferDoneBtn")?.addEventListener("click", async () => {
   await window.pywebview.api.transfer_clear_completed();
@@ -4523,10 +4975,11 @@ function formatTransferJobMeta(job) {
   }
   if (job.status === "done") {
     const skippedNote = job.skipped_files > 0 ? ` · bỏ qua ${job.skipped_files} trùng` : "";
+    const errNote = job.failed_files > 0 ? ` · ${job.failed_files} lỗi` : "";
     const modeWord = job.mode === "move" ? "Đã chuyển" : "Đã chép";
     return {
-      text: `${modeWord} ${job.completed_files}/${job.total_files} file → ${job.dst_folder_name} (${job.dst_email})${skippedNote} · ${formatDuration(job.elapsed_sec)}`,
-      cls: "job-meta done-text",
+      text: `${modeWord} ${job.completed_files}/${job.total_files} file → ${job.dst_folder_name} (${job.dst_email})${skippedNote}${errNote} · ${formatDuration(job.elapsed_sec)}`,
+      cls: job.failed_files > 0 ? "job-meta error-text" : "job-meta done-text",
     };
   }
   if (job.status === "cancelled") return { text: "Đã huỷ chuyển dữ liệu", cls: "job-meta" };
@@ -4538,6 +4991,11 @@ function renderTransferJobs(jobs) {
   const list = $("transferJobList");
   if (!wrap || !list) return;
   const arr = Array.isArray(jobs) ? jobs : [];
+  latestTransferJobsMap = {};
+  arr.forEach((j) => {
+    latestTransferJobsMap[j.job_id] = j;
+  });
+
   if (!arr.length) {
     lastTransferJobsSig = "";
     wrap.classList.add("hidden");
@@ -4560,6 +5018,9 @@ function renderTransferJobs(jobs) {
       }
       const fillEl = card.querySelector(".progress-fill");
       if (fillEl) fillEl.style.width = `${job.percent}%`;
+      if (expandedTransferJobIds.has(job.job_id)) {
+        refreshTransferJobDrawer(job.job_id, false);
+      }
     });
     return;
   }
@@ -4570,6 +5031,7 @@ function renderTransferJobs(jobs) {
     .map((job) => {
       const isRunning = ["queued", "preparing", "running"].includes(job.status);
       const isPaused = job.status === "paused";
+      const isExp = expandedTransferJobIds.has(job.job_id);
       let iconClass = "active";
       let iconChar = "⇄";
       if (job.status === "done") {
@@ -4589,20 +5051,23 @@ function renderTransferJobs(jobs) {
           : "";
       const canPrio = job.status === "queued" || isPaused;
       const prioBtns = canPrio
-        ? `<button class="btn-prioritize" onclick="prioritizeTransfer('${job.job_id}', false)">⬆ Lên đầu</button>` +
+        ? `<button class="btn-prioritize" onclick="event.stopPropagation(); prioritizeTransfer('${job.job_id}', false)">⬆ Lên đầu</button>` +
           (hasOtherActiveTr
-            ? `<button class="btn-prioritize" onclick="prioritizeTransfer('${job.job_id}', true)">⚡ Chạy ngay</button>`
+            ? `<button class="btn-prioritize" onclick="event.stopPropagation(); prioritizeTransfer('${job.job_id}', true)">⚡ Chạy ngay</button>`
             : "")
         : "";
       let actions = "";
       if (isRunning) {
-        actions = `${prioBtns}<button class="btn-pause" onclick="pauseTransfer('${job.job_id}')">⏸ Tạm dừng</button><button class="btn-cancel" onclick="cancelTransfer('${job.job_id}')">✕ Huỷ</button>`;
+        actions = `${prioBtns}<button class="btn-pause" onclick="event.stopPropagation(); pauseTransfer('${job.job_id}')">⏸ Tạm dừng</button><button class="btn-cancel" onclick="event.stopPropagation(); cancelTransfer('${job.job_id}')">✕ Huỷ</button>`;
       } else if (isPaused) {
-        actions = `${prioBtns}<button class="btn-resume" onclick="resumeTransfer('${job.job_id}')">▶ Tiếp tục</button><button class="btn-cancel" onclick="cancelTransfer('${job.job_id}')">✕ Huỷ</button>`;
+        actions = `${prioBtns}<button class="btn-resume" onclick="event.stopPropagation(); resumeTransfer('${job.job_id}')">▶ Tiếp tục</button><button class="btn-cancel" onclick="event.stopPropagation(); cancelTransfer('${job.job_id}')">✕ Huỷ</button>`;
+      } else if (job.can_retry_failed) {
+        actions = `<button class="btn-resume" onclick="event.stopPropagation(); retryTransfer('${job.job_id}')">↻ Thử lại lỗi</button>`;
       }
       return `
-        <div class="job-item" data-transfer-job-id="${job.job_id}">
-          <div class="job-item-head">
+        <div class="job-item ${isExp ? "expanded" : ""}" data-transfer-job-id="${job.job_id}">
+          <div class="job-item-head" onclick="toggleTransferJobExpand('${job.job_id}')" title="Bấm để xem danh sách file đã/đang chuyển">
+            <span class="job-chevron">▶</span>
             <div class="job-status-icon ${iconClass}">${iconChar}</div>
             <div class="job-info">
               <div class="job-title">${escapeHtml(job.title || `${job.src_email} → ${job.dst_email}`)}</div>
@@ -4611,9 +5076,16 @@ function renderTransferJobs(jobs) {
             </div>
             <div class="job-actions">${actions}</div>
           </div>
+          <div class="job-files-drawer ${isExp ? "" : "hidden"}" id="tr-drawer-${job.job_id}"></div>
         </div>`;
     })
     .join("");
+
+  arr.forEach((job) => {
+    if (expandedTransferJobIds.has(job.job_id)) {
+      refreshTransferJobDrawer(job.job_id, true);
+    }
+  });
 }
 
 if (window.pywebview && window.pywebview.api) {

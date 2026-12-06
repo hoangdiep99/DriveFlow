@@ -1,6 +1,6 @@
 ﻿; DriveFlow Windows Installer Script (Inno Setup 6)
 #ifndef MyAppVersion
-  #define MyAppVersion "2.7.3"
+  #define MyAppVersion "2.7.4"
 #endif
 #ifndef MyAppSource
   #define MyAppSource "..\dist\DriveFlow"

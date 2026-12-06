@@ -36,8 +36,11 @@ let expSortDir = "asc";
 let expSelectedIds = new Set();
 let expSelectionAnchorId = null;
 let expSelectionFocusId = null;
+let expTreeFocusedId = null;
 let expFreeBytesText = "";
 let expJustFinishedMarquee = false;
+const expPinnedNewFolders = new Map(); // parentId -> Map<folderId, { item, ts }>
+const expPendingRenames = new Map();   // itemId -> { name, ts }
 let expClipboard = { mode: null, ids: [] };
 let lastAuthEmail = "";
 let lastUploadDoneCount = 0;
@@ -1226,7 +1229,7 @@ async function initExplorerTreeAndQuota() {
   }
   const tRes = await window.pywebview.api.explorer_tree_children("root");
   if (tRes && tRes.ok) {
-    treeChildrenMap["root"] = tRes.folders;
+    treeChildrenMap["root"] = mergePinnedTreeChildren("root", tRes.folders || []);
   }
   // Preload children for any expanded ancestors of the restored folder path
   for (const crumb of expStack.slice(0, -1)) {
@@ -1299,6 +1302,7 @@ function findTreePath(nodeId, nodeName, targetId) {
 }
 
 window.selectTreeFolder = (id, name) => {
+  expTreeFocusedId = id;
   if (id === "root") {
     expStack = [{ id: "root", name: treeRootName }];
   } else if (id === "__shared__") {
@@ -1561,6 +1565,7 @@ $("explorerList").addEventListener("click", (e) => {
   if (!el) return;
   e.stopPropagation();
   hideContextMenu();
+  expTreeFocusedId = null;
   const id = el.dataset.id;
   const ctrl = e.ctrlKey || e.metaKey;
   if (e.shiftKey) {
@@ -1775,21 +1780,116 @@ async function pasteHere() {
   }
 }
 
+let expNameModalResolve = null;
+
+function openExpNameModal({ title, label, initialValue = "", selectStem = false, confirmLabel = "Xác nhận" }) {
+  return new Promise((resolve) => {
+    if (expNameModalResolve) expNameModalResolve(null);
+    expNameModalResolve = resolve;
+    const modal = $("expNameModal");
+    const input = $("expNameInput");
+    if (!modal || !input) {
+      const val = prompt(label || title, initialValue);
+      expNameModalResolve = null;
+      resolve(val ? val.trim() : null);
+      return;
+    }
+    $("expNameTitle").textContent = title || "Nhập tên";
+    $("expNameLabel").textContent = label || "Tên:";
+    $("expNameConfirmBtn").textContent = confirmLabel || "Xác nhận";
+    input.value = initialValue || "";
+    modal.classList.remove("hidden");
+    requestAnimationFrame(() => {
+      input.focus();
+      if (selectStem && input.value.includes(".")) {
+        const dotIdx = input.value.lastIndexOf(".");
+        if (dotIdx > 0) input.value ? input.setSelectionRange(0, dotIdx) : null;
+        else input.select();
+      } else {
+        input.select();
+      }
+    });
+  });
+}
+
+function closeExpNameModal(result) {
+  const modal = $("expNameModal");
+  if (modal) modal.classList.add("hidden");
+  const r = expNameModalResolve;
+  expNameModalResolve = null;
+  if (r) r(result);
+}
+
+$("closeExpNameBtn")?.addEventListener("click", () => closeExpNameModal(null));
+$("expNameCancelBtn")?.addEventListener("click", () => closeExpNameModal(null));
+$("expNameConfirmBtn")?.addEventListener("click", () => {
+  const val = ($("expNameInput")?.value || "").trim();
+  closeExpNameModal(val || null);
+});
+$("expNameInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    e.stopPropagation();
+    const val = ($("expNameInput")?.value || "").trim();
+    closeExpNameModal(val || null);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    closeExpNameModal(null);
+  }
+});
+
+function sortTreeChildren(list) {
+  return [...list].sort((a, b) =>
+    (a.name || "").localeCompare(b.name || "", undefined, { numeric: true, sensitivity: "base" })
+  );
+}
+
+async function refreshExplorerTreeInBackground() {
+  const expandedIds = Array.from(treeExpanded).filter((id) => id && id !== "root");
+  await Promise.all([
+    initExplorerTreeAndQuota(),
+    ...expandedIds.map(async (expId) => {
+      const tRes = await window.pywebview.api.explorer_tree_children(expId);
+      if (tRes && tRes.ok) {
+        treeChildrenMap[expId] = mergePinnedTreeChildren(expId, tRes.folders || []);
+      }
+    }),
+  ]);
+  renderTree();
+}
+
+function mergePinnedTreeChildren(parentId, serverFolders) {
+  const now = Date.now();
+  const base = (serverFolders || []).map((f) => {
+    const ren = expPendingRenames.get(f.id);
+    if (ren && now - ren.ts < 15000) return { ...f, name: ren.name };
+    return f;
+  });
+  const pinnedMap = expPinnedNewFolders.get(parentId);
+  if (!pinnedMap || !pinnedMap.size) return base;
+  const seen = new Set(base.map((f) => f.id));
+  for (const [fid, rec] of Array.from(pinnedMap.entries())) {
+    if (seen.has(fid)) {
+      pinnedMap.delete(fid);
+    } else if (now - rec.ts > 15000) {
+      pinnedMap.delete(fid);
+    } else {
+      const ren = expPendingRenames.get(fid);
+      base.push({ id: fid, name: ren && now - ren.ts < 15000 ? ren.name : rec.item.name });
+    }
+  }
+  return sortTreeChildren(base);
+}
+
 async function refreshExplorerAll() {
   const cur = expStack[expStack.length - 1];
-  await initExplorerTreeAndQuota();
-  for (const expId of Array.from(treeExpanded)) {
-    if (expId === "root") continue;
-    const tRes = await window.pywebview.api.explorer_tree_children(expId);
-    if (tRes && tRes.ok) treeChildrenMap[expId] = tRes.folders;
-  }
-  renderTree();
   const q = $("expSearchInput").value.trim();
-  if (q && (expSearchMode === "cache" || expSearchMode === "local")) {
-    await runExplorerSearch(q, { forceOnline: false });
-  } else {
-    await loadExplorer(cur.id, q);
-  }
+  const mainTask =
+    q && (expSearchMode === "cache" || expSearchMode === "local")
+      ? runExplorerSearch(q, { forceOnline: false })
+      : loadExplorer(cur.id, q);
+  await Promise.all([mainTask, refreshExplorerTreeInBackground()]);
 }
 
 // Sort & View dropdown toggles
@@ -1932,82 +2032,134 @@ document.addEventListener("click", () => {
   $("expViewMenu").classList.add("hidden");
 });
 
-document.addEventListener("keydown", (e) => {
-  if ($("tabExplorer").classList.contains("hidden")) return;
-  if (document.activeElement && ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
-  const ctrl = e.ctrlKey || e.metaKey;
-  const firstId = Array.from(expSelectedIds)[0];
-  const item = firstId ? getItemById(firstId) : null;
+window.addEventListener(
+  "keydown",
+  (e) => {
+    const key = e.key || "";
+    const code = e.code || "";
+    const isF5 = key === "F5" || code === "F5" || e.keyCode === 116;
+    const isF2 = key === "F2" || code === "F2" || e.keyCode === 113;
 
-  if (ctrl && e.key.toLowerCase() === "c" && expSelectedIds.size > 0) {
-    e.preventDefault();
-    copySelected("copy");
-  } else if (ctrl && e.key.toLowerCase() === "x" && expSelectedIds.size > 0) {
-    e.preventDefault();
-    copySelected("cut");
-  } else if (ctrl && e.key.toLowerCase() === "v") {
-    e.preventDefault();
-    pasteHere();
-  } else if (ctrl && e.key.toLowerCase() === "a") {
-    e.preventDefault();
-    expSelectedIds = new Set(expSortedCache.map((x) => x.id));
-    expSelectionAnchorId = expSortedCache[0]?.id || null;
-    expSelectionFocusId = expSortedCache[expSortedCache.length - 1]?.id || null;
-    syncExplorerSelectionClasses();
-  } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key) && expSortedCache.length > 0) {
-    e.preventDefault();
-    const curId = expSelectionFocusId || firstId || expSelectionAnchorId;
-    let idx = curId ? expSortedCache.findIndex((x) => x.id === curId) : -1;
-    const cols = getExplorerGridColumns();
-    if (idx < 0) {
-      idx = 0;
-    } else if (e.key === "ArrowLeft") {
-      idx = Math.max(0, idx - 1);
-    } else if (e.key === "ArrowRight") {
-      idx = Math.min(expSortedCache.length - 1, idx + 1);
-    } else if (e.key === "ArrowUp") {
-      idx = Math.max(0, idx - cols);
-    } else if (e.key === "ArrowDown") {
-      idx = Math.min(expSortedCache.length - 1, idx + cols);
+    // Always hijack F5 at window-capture level so EdgeWebView2 never triggers browser page reload
+    if (isF5) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!$("tabExplorer").classList.contains("hidden")) {
+        refreshExplorerAll();
+      } else if (!$("tabCleaner").classList.contains("hidden") && window.pywebview?.api?.cleaner_get_state) {
+        window.pywebview.api.cleaner_get_state().then((res) => {
+          if (res && res.ok && res.data) renderCleanerResult(res.data);
+        });
+      } else {
+        window.pywebview?.api?.get_initial_state?.().then((st) => {
+          if (st?.jobs) { jobs = st.jobs; renderJobs(); }
+          if (st?.upload_jobs) { uploadJobs = st.upload_jobs; renderUploadJobs(); }
+        });
+      }
+      return;
     }
-    while (idx >= expRenderedCount && expRenderedCount < expSortedCache.length) {
-      appendExplorerBatch();
+
+    if ($("tabExplorer").classList.contains("hidden")) return;
+    // Do not intercept keys while any modal dialog is open
+    const hasOpenModal = ["settingsModal", "previewModal", "uploadConflictModal", "expNameModal", "lightboxModal", "loginGuideModal"].some(
+      (id) => $(id) && !$(id).classList.contains("hidden")
+    );
+    if (hasOpenModal) return;
+
+    const activeEl = document.activeElement;
+    const isTypingInInput = activeEl && ["INPUT", "SELECT", "TEXTAREA"].includes(activeEl.tagName);
+
+    if (isF2) {
+      if (isTypingInInput) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const targetId =
+        expSelectionFocusId && expSelectedIds.has(expSelectionFocusId)
+          ? expSelectionFocusId
+          : Array.from(expSelectedIds)[0];
+      let targetItem = targetId ? getItemById(targetId) : null;
+      if (!targetItem && expTreeFocusedId && !["root", "__shared__", "__drives__", "__trash__"].includes(expTreeFocusedId)) {
+        const cur = expStack[expStack.length - 1];
+        if (cur && cur.id === expTreeFocusedId) {
+          targetItem = { id: cur.id, name: cur.name, is_folder: true };
+        }
+      }
+      if (targetItem) {
+        window.renameExpItem(targetItem.id, targetItem.name);
+      }
+      return;
     }
-    const targetId = expSortedCache[idx]?.id;
-    if (!targetId) return;
-    if (e.shiftKey) {
-      if (!expSelectionAnchorId) expSelectionAnchorId = curId || targetId;
-      selectExplorerRange(expSelectionAnchorId, targetId, ctrl);
-    } else {
+
+    if (isTypingInInput) return;
+    const ctrl = e.ctrlKey || e.metaKey;
+    const firstId = Array.from(expSelectedIds)[0];
+    const item = firstId ? getItemById(firstId) : null;
+
+    if (ctrl && key.toLowerCase() === "c" && expSelectedIds.size > 0) {
+      e.preventDefault();
+      copySelected("copy");
+    } else if (ctrl && key.toLowerCase() === "x" && expSelectedIds.size > 0) {
+      e.preventDefault();
+      copySelected("cut");
+    } else if (ctrl && key.toLowerCase() === "v") {
+      e.preventDefault();
+      pasteHere();
+    } else if (ctrl && key.toLowerCase() === "a") {
+      e.preventDefault();
+      expSelectedIds = new Set(expSortedCache.map((x) => x.id));
+      expSelectionAnchorId = expSortedCache[0]?.id || null;
+      expSelectionFocusId = expSortedCache[expSortedCache.length - 1]?.id || null;
+      syncExplorerSelectionClasses();
+    } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(key) && expSortedCache.length > 0) {
+      e.preventDefault();
+      const curId = expSelectionFocusId || firstId || expSelectionAnchorId;
+      let idx = curId ? expSortedCache.findIndex((x) => x.id === curId) : -1;
+      const cols = getExplorerGridColumns();
+      if (idx < 0) {
+        idx = 0;
+      } else if (key === "ArrowLeft") {
+        idx = Math.max(0, idx - 1);
+      } else if (key === "ArrowRight") {
+        idx = Math.min(expSortedCache.length - 1, idx + 1);
+      } else if (key === "ArrowUp") {
+        idx = Math.max(0, idx - cols);
+      } else if (key === "ArrowDown") {
+        idx = Math.min(expSortedCache.length - 1, idx + cols);
+      }
+      while (idx >= expRenderedCount && expRenderedCount < expSortedCache.length) {
+        appendExplorerBatch();
+      }
+      const targetId = expSortedCache[idx]?.id;
+      if (!targetId) return;
+      if (e.shiftKey) {
+        if (!expSelectionAnchorId) expSelectionAnchorId = curId || targetId;
+        selectExplorerRange(expSelectionAnchorId, targetId, ctrl);
+      } else {
+        expSelectedIds.clear();
+        expSelectedIds.add(targetId);
+        expSelectionAnchorId = targetId;
+        expSelectionFocusId = targetId;
+      }
+      syncExplorerSelectionClasses();
+      const targetEl = document.querySelector(`#explorerList .exp-item[data-id="${targetId}"]`);
+      if (targetEl) targetEl.scrollIntoView({ block: "nearest" });
+    } else if (key === "Escape") {
+      expClipboard = { mode: null, ids: [] };
       expSelectedIds.clear();
-      expSelectedIds.add(targetId);
-      expSelectionAnchorId = targetId;
-      expSelectionFocusId = targetId;
+      expSelectionAnchorId = null;
+      expSelectionFocusId = null;
+      hideContextMenu();
+      syncExplorerSelectionClasses();
+    } else if (key === "Delete" && item) {
+      e.preventDefault();
+      trashSelectedItems(item);
+    } else if (key === "Enter" && item) {
+      e.preventDefault();
+      openItemAction(item);
     }
-    syncExplorerSelectionClasses();
-    const targetEl = document.querySelector(`#explorerList .exp-item[data-id="${targetId}"]`);
-    if (targetEl) targetEl.scrollIntoView({ block: "nearest" });
-  } else if (e.key === "Escape") {
-    expClipboard = { mode: null, ids: [] };
-    expSelectedIds.clear();
-    expSelectionAnchorId = null;
-    expSelectionFocusId = null;
-    hideContextMenu();
-    syncExplorerSelectionClasses();
-  } else if (e.key === "F2" && item) {
-    e.preventDefault();
-    window.renameExpItem(item.id, item.name);
-  } else if (e.key === "Delete" && item) {
-    e.preventDefault();
-    trashSelectedItems(item);
-  } else if (e.key === "F5") {
-    e.preventDefault();
-    refreshExplorerAll();
-  } else if (e.key === "Enter" && item) {
-    e.preventDefault();
-    openItemAction(item);
-  }
-});
+  },
+  { capture: true }
+);
 
 $("closeLightboxBtn").addEventListener("click", () => $("lightboxModal").classList.add("hidden"));
 
@@ -2198,13 +2350,16 @@ window.jumpCrumb = (idx) => {
 };
 
 async function loadExplorer(folderId, search, opts = {}) {
-  expSelectedIds.clear();
-  expSelectionAnchorId = null;
-  expSelectionFocusId = null;
-  renderBreadcrumbs();
-  $("explorerList").innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách Google Drive...</div>`;
+  if (!opts.silent) {
+    expSelectedIds.clear();
+    expSelectionAnchorId = null;
+    expSelectionFocusId = null;
+    renderBreadcrumbs();
+    $("explorerList").innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Đang tải danh sách Google Drive...</div>`;
+  }
   const res = await window.pywebview.api.explorer_list(folderId, search || "");
   if (!res || !res.ok) {
+    if (opts.silent) return;
     if (opts.fallbackToRoot && folderId !== "root" && !search) {
       expStack = [{ id: "root", name: treeRootName || "My Drive" }];
       persistExplorerLocation();
@@ -2218,18 +2373,51 @@ async function loadExplorer(folderId, search, opts = {}) {
     expStack[expStack.length - 1] = { id: data.folder_id, name: data.folder_name };
     renderBreadcrumbs();
   }
-  expItemsCache = data.items || [];
+  const nowTs = Date.now();
+  const loadedItems = (data.items || []).map((it) => {
+    const ren = expPendingRenames.get(it.id);
+    if (ren && nowTs - ren.ts < 15000) return { ...it, name: ren.name };
+    return it;
+  });
+  // Keep recently created folders if Drive API list index has brief propagation lag
+  const pinnedMap = !search ? expPinnedNewFolders.get(data.folder_id) : null;
+  if (pinnedMap && pinnedMap.size) {
+    const seenIds = new Set(loadedItems.map((x) => x.id));
+    for (const [fid, rec] of Array.from(pinnedMap.entries())) {
+      if (seenIds.has(fid)) {
+        pinnedMap.delete(fid);
+      } else if (nowTs - rec.ts > 15000) {
+        pinnedMap.delete(fid);
+      } else {
+        const ren = expPendingRenames.get(fid);
+        const itemCopy = ren && nowTs - ren.ts < 15000 ? { ...rec.item, name: ren.name } : { ...rec.item };
+        loadedItems.unshift(itemCopy);
+      }
+    }
+  }
+  expItemsCache = loadedItems;
   isExpTrashView = Boolean(data.is_trash);
   if (!search) {
     persistExplorerLocation();
     if (!isExpTrashView) {
-      treeChildrenMap[data.folder_id] = expItemsCache
-        .filter((x) => x.is_folder)
-        .map((x) => ({ id: x.id, name: x.name }));
+      treeChildrenMap[data.folder_id] = sortTreeChildren(
+        expItemsCache
+          .filter((x) => x.is_folder)
+          .map((x) => ({ id: x.id, name: x.name }))
+      );
       renderTree();
     }
   }
+  if (opts.selectId && expItemsCache.some((x) => x.id === opts.selectId)) {
+    expSelectedIds = new Set([opts.selectId]);
+    expSelectionAnchorId = opts.selectId;
+    expSelectionFocusId = opts.selectId;
+  }
   renderExplorerItems();
+  if (opts.selectId) {
+    const row = document.querySelector(`#explorerList .exp-item[data-id="${opts.selectId}"]`);
+    if (row) row.scrollIntoView({ block: "nearest" });
+  }
 }
 
 window.openExpFolder = (id, name) => {
@@ -2281,11 +2469,35 @@ window.downloadSelectedExpItems = async (fallbackItem) => {
 };
 
 window.renameExpItem = async (id, oldName) => {
-  const next = prompt("Nhập tên mới:", oldName);
+  const existing = getItemById(id);
+  const isFolder = existing ? Boolean(existing.is_folder) : true;
+  const next = await openExpNameModal({
+    title: "Đổi tên",
+    label: "Nhập tên mới:",
+    initialValue: oldName,
+    selectStem: !isFolder,
+    confirmLabel: "Lưu tên mới",
+  });
   if (!next || next === oldName) return;
   const res = await window.pywebview.api.explorer_rename(id, next);
-  if (res && res.ok) refreshExplorerAll();
-  else alert(res?.error || "Không thể đổi tên.");
+  if (res && res.ok) {
+    expPendingRenames.set(id, { name: next, ts: Date.now() });
+    expItemsCache = expItemsCache.map((it) => (it.id === id ? { ...it, name: next } : it));
+    for (const parentId of Object.keys(treeChildrenMap)) {
+      const list = treeChildrenMap[parentId];
+      if (Array.isArray(list) && list.some((c) => c.id === id)) {
+        treeChildrenMap[parentId] = sortTreeChildren(list.map((c) => (c.id === id ? { ...c, name: next } : c)));
+      }
+    }
+    expStack = expStack.map((c) => (c.id === id ? { ...c, name: next } : c));
+    renderBreadcrumbs();
+    renderTree();
+    renderExplorerItems();
+    const cur = expStack[expStack.length - 1];
+    loadExplorer(cur.id, $("expSearchInput")?.value.trim() || "", { selectId: id, silent: true });
+  } else {
+    alert(res?.error || "Không thể đổi tên.");
+  }
 };
 
 window.trashExpItem = async (id, name) => {
@@ -2359,12 +2571,60 @@ $("expSearchBtn")?.addEventListener("click", () => {
 });
 
 $("expMkdirBtn").addEventListener("click", async () => {
-  const name = prompt("Nhập tên thư mục mới:");
+  const name = await openExpNameModal({
+    title: "Tạo thư mục mới",
+    label: "Nhập tên thư mục mới:",
+    initialValue: "",
+    selectStem: false,
+    confirmLabel: "+ Tạo thư mục",
+  });
   if (!name) return;
   const cur = expStack[expStack.length - 1];
   const res = await window.pywebview.api.explorer_mkdir(cur.id, name);
-  if (res && res.ok) refreshExplorerAll();
-  else alert(res?.error || "Không thể tạo thư mục.");
+  if (res && res.ok) {
+    const f = res.folder || {};
+    const newFolderItem = {
+      id: f.id,
+      name: f.name || name,
+      mimeType: f.mimeType || "application/vnd.google-apps.folder",
+      is_folder: true,
+      size: 0,
+      modifiedTime: f.modifiedTime || "",
+      webViewLink: f.webViewLink || "",
+      shared: false,
+      thumbnailLink: "",
+      hasThumbnail: false,
+    };
+    if (newFolderItem.id) {
+      if (!expPinnedNewFolders.has(cur.id)) expPinnedNewFolders.set(cur.id, new Map());
+      expPinnedNewFolders.get(cur.id).set(newFolderItem.id, { item: newFolderItem, ts: Date.now() });
+      // Clear local/search filter if active so user immediately sees newly created folder in cur
+      if ($("expSearchInput")?.value.trim() || expSearchMode) {
+        resetExplorerSearchState();
+      }
+      if (!expItemsCache.some((x) => x.id === newFolderItem.id)) {
+        expItemsCache = [newFolderItem, ...expItemsCache];
+      }
+      const prevTreeKids = Array.isArray(treeChildrenMap[cur.id]) ? treeChildrenMap[cur.id] : [];
+      if (!prevTreeKids.some((x) => x.id === newFolderItem.id)) {
+        treeChildrenMap[cur.id] = sortTreeChildren([...prevTreeKids, { id: newFolderItem.id, name: newFolderItem.name }]);
+      }
+      treeExpanded.add(cur.id);
+      expSelectedIds = new Set([newFolderItem.id]);
+      expSelectionAnchorId = newFolderItem.id;
+      expSelectionFocusId = newFolderItem.id;
+      renderTree();
+      renderExplorerItems();
+      const row = document.querySelector(`#explorerList .exp-item[data-id="${newFolderItem.id}"]`);
+      if (row) row.scrollIntoView({ block: "nearest" });
+      refreshExplorerTreeInBackground();
+      loadExplorer(cur.id, "", { selectId: newFolderItem.id, silent: true });
+    } else {
+      refreshExplorerAll();
+    }
+  } else {
+    alert(res?.error || "Không thể tạo thư mục.");
+  }
 });
 
 $("expShareCurrentBtn").addEventListener("click", async () => {

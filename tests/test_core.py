@@ -1694,3 +1694,128 @@ def test_explorer_download_items_parses_multiple_ids(tmp_path, monkeypatch):
         "2ZyXwVuTsRqPoNmLkJiHgFeDc",
     ]
 
+
+def test_upload_dynamic_worker_scaling_mid_job(tmp_path, monkeypatch):
+    import threading
+    import time
+    from core.drive_auth import DriveAuthManager
+    from core.uploader import UploadFileTask, UploadJob, UploadManager
+
+    mgr = UploadManager(auth=DriveAuthManager(), on_event=lambda *_: None, history_path=tmp_path / "dyn_up.json")
+    monkeypatch.setattr(mgr.auth, "get_service", lambda: object())
+    monkeypatch.setattr(mgr, "_list_existing_children", lambda svc, fid: {})
+
+    tasks = []
+    for i in range(6):
+        f = tmp_path / f"f{i}.bin"
+        f.write_bytes(b"ABCD")
+        tasks.append(
+            UploadFileTask(
+                local_path=f,
+                name=f"f{i}.bin",
+                size=4,
+                drive_parent_id="root",
+                relative_path=f"f{i}.bin",
+            )
+        )
+
+    job = UploadJob(
+        job_id="up_dyn_workers",
+        local_paths=[str(tmp_path)],
+        target_folder_id="root",
+        target_folder_name="My Drive",
+        upload_workers=2,
+        conflict_mode="rename",
+        tasks=tasks,
+    )
+    with mgr._lock:
+        mgr._jobs[job.job_id] = job
+        mgr._job_order.insert(0, job.job_id)
+
+    gate = threading.Event()
+    state_lock = threading.Lock()
+    active_count = [0]
+    reached_two = threading.Event()
+    reached_four = threading.Event()
+
+    def fake_upload_one(j, task, existing, on_chunk):
+        with state_lock:
+            active_count[0] += 1
+            if active_count[0] >= 2:
+                reached_two.set()
+            if active_count[0] >= 4:
+                reached_four.set()
+        gate.wait(timeout=5.0)
+        task.completed = True
+        task.uploaded_offset = task.size
+        on_chunk(task.size)
+        with state_lock:
+            active_count[0] -= 1
+        return "ok", ""
+
+    monkeypatch.setattr(mgr, "_upload_one", fake_upload_one)
+
+    t = threading.Thread(target=mgr._process_job, args=(job,), daemon=True)
+    t.start()
+
+    assert reached_two.wait(timeout=3.0), "Expected 2 initial concurrent upload workers"
+    time.sleep(0.15)
+    assert active_count[0] == 2
+
+    # Scale from 2 -> 4 while tasks 0 and 1 are STILL blocked inside fake_upload_one
+    mgr.set_upload_workers(4)
+    assert reached_four.wait(timeout=3.0), f"Expected live scale to 4 workers, active={active_count[0]}"
+    assert active_count[0] == 4
+
+    gate.set()
+    t.join(timeout=5.0)
+    assert job.status == "done"
+    assert job.completed_files == 6
+
+
+def test_save_user_settings_updates_upload_workers_and_mkdir_shape(tmp_path):
+    from main import AppBridge
+
+    calls = {}
+
+    class DummyDl:
+        def set_speed_limit_mbps(self, v): calls["dl_mbps"] = v
+        def set_tuning(self, w, r): calls["dl_tuning"] = (w, r)
+
+    class DummyUp:
+        def set_speed_limit_mbps(self, v): calls["up_mbps"] = v
+        def set_upload_workers(self, w): calls["up_workers"] = w
+
+    class DummyExplorer:
+        def create_folder(self, pid, name):
+            return {
+                "id": "new_fid_123",
+                "name": name,
+                "mimeType": "application/vnd.google-apps.folder",
+                "modifiedTime": "2026-12-06T03:00:00.000Z",
+                "webViewLink": "https://drive.google.com/drive/folders/new_fid_123",
+            }
+
+    class DummyCleaner:
+        def sync_cache_add_folder(self, created, pid): calls["cleaner_add"] = (created["id"], pid)
+
+    bridge = AppBridge.__new__(AppBridge)
+    bridge._settings = {"download_dir": str(tmp_path)}
+    bridge._manager = DummyDl()
+    bridge._uploader = DummyUp()
+    bridge._explorer = DummyExplorer()
+    bridge._cleaner = DummyCleaner()
+
+    res_save = bridge.save_user_settings({"upload_workers": 4, "max_speed_mbps": 8, "custom_workers": 6})
+    assert res_save["ok"] is True
+    assert calls["up_workers"] == 4
+    assert calls["up_mbps"] == 8
+
+    res_mk = bridge.explorer_mkdir("parent_1", "New Album")
+    assert res_mk["ok"] is True
+    assert res_mk["folder"]["id"] == "new_fid_123"
+    assert res_mk["folder"]["is_folder"] is True
+    assert res_mk["folder"]["modifiedTime"] == "2026-12-06 03:00"
+    assert calls["cleaner_add"] == ("new_fid_123", "parent_1")
+
+

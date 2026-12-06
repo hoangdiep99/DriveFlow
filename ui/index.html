@@ -21,7 +21,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>DriveFlow</h1>
-            <span class="version-badge" id="versionBadge">v2.7.3</span>
+            <span class="version-badge" id="versionBadge">v2.7.4</span>
           </div>
         </div>
       </div>
@@ -155,7 +155,7 @@
             <button class="exp-search-clear hidden" id="expSearchClearBtn" title="Xoá tìm kiếm">✕</button>
           </div>
           <button class="btn-mini" id="expSearchBtn" title="Tìm kiếm ngay">🔍</button>
-          <button class="btn-mini" id="expRefreshBtn" title="Làm mới">↻</button>
+          <button class="btn-mini" id="expRefreshBtn" title="Làm mới (F5)">↻</button>
         </div>
 
         <div class="explorer-toolbar">
@@ -314,7 +314,7 @@
 
     <!-- Footer -->
     <footer class="footer" id="footerText">
-      DriveFlow v2.7.3 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
+      DriveFlow v2.7.4 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
     </footer>
   </div>
 
@@ -502,6 +502,24 @@
           <button class="btn-secondary" id="upConflictKeepBtn" title="Tải lên thành file mới nằm cạnh file cũ">📄 Giữ cả hai</button>
           <button class="btn-warn" id="upConflictOverwriteBtn" title="Thay nội dung file cũ trên Drive (giữ nguyên link share)">↻ Ghi đè</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Explorer Create Folder / Rename Modal -->
+  <div class="modal-backdrop hidden" id="expNameModal">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h3 id="expNameTitle">Tạo thư mục mới</h3>
+        <button class="icon-close" id="closeExpNameBtn">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="expNameInput" id="expNameLabel">Tên mục:</label>
+        <input type="text" id="expNameInput" class="text-input" autocomplete="off" />
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" id="expNameCancelBtn">Huỷ</button>
+        <button class="btn-primary" id="expNameConfirmBtn">Xác nhận</button>
       </div>
     </div>
   </div>

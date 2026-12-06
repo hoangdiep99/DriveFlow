@@ -226,7 +226,7 @@ class DriveExplorer:
         }
         created = (
             svc.files()
-            .create(body=body, fields="id,name,webViewLink", supportsAllDrives=True)
+            .create(body=body, fields="id,name,mimeType,modifiedTime,webViewLink", supportsAllDrives=True)
             .execute()
         )
         return created
@@ -552,6 +552,8 @@ class UploadManager:
         self._jobs: dict[str, UploadJob] = {}
         self._job_order: list[str] = []
         self._lock = threading.Lock()
+        self._workers_cond = threading.Condition()
+        self._default_workers: int = 4
         self._queue: queue.Queue[str] = queue.Queue()
         self._thread_local = threading.local()
         self._load_history()
@@ -647,6 +649,28 @@ class UploadManager:
 
     def set_speed_limit_mbps(self, mbps: float) -> None:
         self.limiter.set_limit_mbps(max(0.0, float(mbps or 0)))
+
+    def set_upload_workers(self, workers: int) -> None:
+        """Dynamically update upload thread count for queued, paused, and currently uploading jobs."""
+        target = max(1, min(12, int(workers or 4)))
+        has_active = False
+        changed_active = False
+        with self._lock:
+            self._default_workers = target
+            for job in self._jobs.values():
+                if job.status in ("queued", "preparing", "uploading", "paused"):
+                    if job.status in ("queued", "preparing", "uploading"):
+                        has_active = True
+                    if job.upload_workers != target:
+                        job.upload_workers = target
+                        if job.status in ("queued", "preparing", "uploading"):
+                            changed_active = True
+        with self._workers_cond:
+            self._workers_cond.notify_all()
+        if has_active and changed_active:
+            self._log("info", f"Đã cập nhật số luồng tải lên thành {target} luồng (áp dụng ngay).")
+        if changed_active:
+            self._emit_jobs(force_save=False)
 
     def _log(self, level: str, message: str) -> None:
         self.on_event("log", {"ts": time.strftime("%H:%M:%S"), "level": level, "message": message})
@@ -751,6 +775,8 @@ class UploadManager:
                 if t.status in ("pending", "uploading"):
                     t.status = "paused"
             self._log("warn", f"Tạm dừng tải lên: {job.title}")
+        with self._workers_cond:
+            self._workers_cond.notify_all()
         self._emit_jobs()
         return True
 
@@ -787,6 +813,8 @@ class UploadManager:
                     if not t.completed and t.status in ("pending", "uploading", "paused"):
                         t.status = "cancelled"
                 self._log("warn", f"Huỷ tức thì tải lên: {job.title}")
+        with self._workers_cond:
+            self._workers_cond.notify_all()
         self._emit_jobs()
         return True
 
@@ -1283,40 +1311,77 @@ class UploadManager:
                     last_emit[0] = now
                     self._emit_jobs(force_save=False)
 
-        with ThreadPoolExecutor(max_workers=job.upload_workers) as pool:
-            future_map = {
-                pool.submit(
-                    self._upload_one,
-                    job,
-                    t,
-                    existing_by_folder.get(t.drive_parent_id, {}),
-                    on_chunk,
-                ): t
-                for t in pending
-            }
-            for fut in as_completed(future_map):
-                task = future_map[fut]
-                if self._is_stopped(job):
-                    break
-                status, err = fut.result()
-                with progress_lock:
-                    if status == "ok":
-                        job.completed_files += 1
-                        task.status = "done"
-                        task.error_message = ""
-                    elif status == "skipped":
-                        job.skipped_files += 1
-                        task.status = "skipped"
-                        task.error_message = ""
-                    elif status == "stopped":
-                        task.status = "cancelled" if job.cancel_event.is_set() else "paused"
-                    else:
-                        job.failed_files += 1
-                        task.status = "error"
-                        task.error_message = err or f"Lỗi tải lên '{task.name}'"
-                        if err:
-                            self._log("error", err)
-                    job.elapsed_sec = prev_elapsed + (time.time() - start_time)
+        max_pool_workers = 12
+        pending_idx = 0
+        total_pending = len(pending)
+        active_futures: dict[Any, UploadFileTask] = {}
+
+        def _on_future_done(_fut: Any) -> None:
+            with self._workers_cond:
+                self._workers_cond.notify_all()
+
+        with ThreadPoolExecutor(max_workers=max_pool_workers) as pool:
+            try:
+                while True:
+                    done_batch: list[tuple[Any, UploadFileTask]] = []
+                    with self._workers_cond:
+                        while not self._is_stopped(job):
+                            limit = max(1, min(max_pool_workers, int(job.upload_workers or 4)))
+                            if pending_idx >= total_pending or len(active_futures) >= limit:
+                                break
+                            t = pending[pending_idx]
+                            pending_idx += 1
+                            fut = pool.submit(
+                                self._upload_one,
+                                job,
+                                t,
+                                existing_by_folder.get(t.drive_parent_id, {}),
+                                on_chunk,
+                            )
+                            active_futures[fut] = t
+                            fut.add_done_callback(_on_future_done)
+
+                        for f in list(active_futures.keys()):
+                            if f.done():
+                                done_batch.append((f, active_futures.pop(f)))
+
+                        should_stop = self._is_stopped(job)
+                        finished_all = pending_idx >= total_pending and not active_futures
+                        if not done_batch and not should_stop and not finished_all:
+                            self._workers_cond.wait(timeout=0.5)
+
+                    for fut, task in done_batch:
+                        try:
+                            status, err = fut.result()
+                        except Exception as exc:
+                            status, err = "error", str(exc)
+                        with progress_lock:
+                            if status == "ok":
+                                job.completed_files += 1
+                                task.status = "done"
+                                task.error_message = ""
+                            elif status == "skipped":
+                                job.skipped_files += 1
+                                task.status = "skipped"
+                                task.error_message = ""
+                            elif status == "stopped":
+                                task.status = "cancelled" if job.cancel_event.is_set() else "paused"
+                            else:
+                                job.failed_files += 1
+                                task.status = "error"
+                                task.error_message = err or f"Lỗi tải lên '{task.name}'"
+                                if err:
+                                    self._log("error", err)
+                            job.elapsed_sec = prev_elapsed + (time.time() - start_time)
+
+                    if done_batch:
+                        self._emit_jobs(force_save=False)
+
+                    if self._is_stopped(job) or (pending_idx >= total_pending and not active_futures):
+                        break
+            finally:
+                for f in list(active_futures.keys()):
+                    f.cancel()
 
         job.speed_bps = 0.0
         job.eta_sec = 0.0

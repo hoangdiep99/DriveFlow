@@ -251,6 +251,7 @@ class AppBridge:
         max_mbps = float(self._settings.get("max_speed_mbps", 0) or 0)
         self._manager.set_speed_limit_mbps(max_mbps)
         self._uploader.set_speed_limit_mbps(max_mbps)
+        self._uploader.set_upload_workers(int(self._settings.get("upload_workers", 4) or 4))
         self._manager.set_tuning(
             int(self._settings.get("custom_workers", 6) or 6),
             int(self._settings.get("reserve_bandwidth_pct", 20) if self._settings.get("reserve_bandwidth_pct") is not None else 20),
@@ -584,7 +585,19 @@ class AppBridge:
             pid = parent_id or "root"
             created = self._explorer.create_folder(pid, name.strip())
             self._cleaner.sync_cache_add_folder(created, pid)
-            return {"ok": True, "folder": created}
+            folder_item = {
+                "id": created["id"],
+                "name": created.get("name", name.strip()),
+                "mimeType": created.get("mimeType", "application/vnd.google-apps.folder"),
+                "is_folder": True,
+                "size": 0,
+                "modifiedTime": (created.get("modifiedTime") or "")[:16].replace("T", " "),
+                "webViewLink": created.get("webViewLink") or f"https://drive.google.com/drive/folders/{created['id']}",
+                "shared": False,
+                "thumbnailLink": "",
+                "hasThumbnail": False,
+            }
+            return {"ok": True, "folder": folder_item}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

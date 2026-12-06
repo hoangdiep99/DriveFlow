@@ -43,14 +43,17 @@ class DriveExplorer:
     def __init__(self, auth: DriveAuthManager) -> None:
         self.auth = auth
 
-    def _require_service(self):
-        svc = self.auth.get_service()
+    def _require_service(self, account_email: str = ""):
+        if account_email and hasattr(self.auth, "get_service_for_account"):
+            svc = self.auth.get_service_for_account(account_email)
+        else:
+            svc = self.auth.get_service()
         if svc is None:
             raise RuntimeError("Vui lòng kết nối tài khoản Google Drive trước khi dùng Explorer / Tải lên.")
         return svc
 
-    def get_storage_info(self) -> dict[str, Any]:
-        svc = self._require_service()
+    def get_storage_info(self, account_email: str = "") -> dict[str, Any]:
+        svc = self._require_service(account_email)
         about = svc.about().get(fields="storageQuota,user(displayName,emailAddress)").execute()
         q = about.get("storageQuota") or {}
         limit = int(q.get("limit") or 0)
@@ -62,10 +65,11 @@ class DriveExplorer:
             "usage": usage,
             "free_bytes": free_bytes,
             "user_name": user.get("displayName") or user.get("emailAddress") or "Drive của tôi",
+            "email": user.get("emailAddress") or account_email or "",
         }
 
-    def list_shared_drives(self) -> list[dict[str, Any]]:
-        svc = self._require_service()
+    def list_shared_drives(self, account_email: str = "") -> list[dict[str, Any]]:
+        svc = self._require_service(account_email)
         drives: list[dict[str, Any]] = []
         page_token: Optional[str] = None
         try:
@@ -93,12 +97,12 @@ class DriveExplorer:
             pass
         return drives
 
-    def list_subfolders(self, folder_id: str = "root") -> list[dict[str, str]]:
-        svc = self._require_service()
+    def list_subfolders(self, folder_id: str = "root", account_email: str = "") -> list[dict[str, str]]:
+        svc = self._require_service(account_email)
         if folder_id == VIRTUAL_TRASH:
             return []
         if folder_id == VIRTUAL_DRIVES:
-            return [{"id": d["id"], "name": d["name"]} for d in self.list_shared_drives()]
+            return [{"id": d["id"], "name": d["name"]} for d in self.list_shared_drives(account_email)]
         if folder_id == VIRTUAL_SHARED:
             q = f"sharedWithMe = true and mimeType = '{FOLDER_MIME}' and trashed = false"
         else:
@@ -127,8 +131,8 @@ class DriveExplorer:
                 break
         return folders
 
-    def list_folder(self, folder_id: str = "root", search_query: str = "") -> dict[str, Any]:
-        svc = self._require_service()
+    def list_folder(self, folder_id: str = "root", search_query: str = "", account_email: str = "") -> dict[str, Any]:
+        svc = self._require_service(account_email)
         folder_name = "My Drive"
         parents: list[str] = []
         is_trash = folder_id == VIRTUAL_TRASH
@@ -139,7 +143,7 @@ class DriveExplorer:
                 "folder_name": "Bộ nhớ dùng chung",
                 "parents": [],
                 "is_trash": False,
-                "items": self.list_shared_drives(),
+                "items": self.list_shared_drives(account_email),
             }
 
         if folder_id == VIRTUAL_SHARED:
@@ -215,10 +219,10 @@ class DriveExplorer:
             "items": items,
         }
 
-    def create_folder(self, parent_id: str, name: str) -> dict[str, Any]:
+    def create_folder(self, parent_id: str, name: str, account_email: str = "") -> dict[str, Any]:
         if parent_id in VIRTUAL_ROOTS:
             raise RuntimeError("Vui lòng mở một thư mục cụ thể (ví dụ trong Drive của tôi) trước khi tạo thư mục mới.")
-        svc = self._require_service()
+        svc = self._require_service(account_email)
         body = {
             "name": name.strip(),
             "mimeType": FOLDER_MIME,
@@ -231,8 +235,8 @@ class DriveExplorer:
         )
         return created
 
-    def get_or_create_share_link(self, file_id: str) -> str:
-        svc = self._require_service()
+    def get_or_create_share_link(self, file_id: str, account_email: str = "") -> str:
+        svc = self._require_service(account_email)
         perms = (
             svc.permissions()
             .list(fileId=file_id, fields="permissions(id,type,role)", supportsAllDrives=True)
@@ -252,34 +256,34 @@ class DriveExplorer:
         )
         return meta.get("webViewLink") or f"https://drive.google.com/open?id={file_id}"
 
-    def rename_item(self, file_id: str, new_name: str) -> None:
-        svc = self._require_service()
+    def rename_item(self, file_id: str, new_name: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
         svc.files().update(
             fileId=file_id, body={"name": new_name.strip()}, supportsAllDrives=True
         ).execute()
 
-    def trash_item(self, file_id: str) -> None:
-        svc = self._require_service()
+    def trash_item(self, file_id: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
         svc.files().update(
             fileId=file_id, body={"trashed": True}, supportsAllDrives=True
         ).execute()
 
-    def restore_item(self, file_id: str) -> None:
-        svc = self._require_service()
+    def restore_item(self, file_id: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
         svc.files().update(
             fileId=file_id, body={"trashed": False}, supportsAllDrives=True
         ).execute()
 
-    def delete_permanently(self, file_id: str) -> None:
-        svc = self._require_service()
+    def delete_permanently(self, file_id: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
         svc.files().delete(fileId=file_id, supportsAllDrives=True).execute()
 
-    def empty_trash(self) -> None:
-        svc = self._require_service()
+    def empty_trash(self, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
         svc.files().emptyTrash().execute()
 
-    def move_item(self, file_id: str, target_parent_id: str) -> None:
-        svc = self._require_service()
+    def move_item(self, file_id: str, target_parent_id: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
         meta = (
             svc.files()
             .get(fileId=file_id, fields="parents", supportsAllDrives=True)
@@ -293,18 +297,18 @@ class DriveExplorer:
             supportsAllDrives=True,
         ).execute()
 
-    def copy_item(self, file_id: str, target_parent_id: str) -> None:
-        svc = self._require_service()
+    def copy_item(self, file_id: str, target_parent_id: str, account_email: str = "") -> None:
+        svc = self._require_service(account_email)
         meta = (
             svc.files()
             .get(fileId=file_id, fields="id,name,mimeType", supportsAllDrives=True)
             .execute()
         )
         if meta.get("mimeType") == FOLDER_MIME:
-            new_folder = self.create_folder(target_parent_id, meta.get("name") or "Folder")
-            children = self.list_folder(file_id)
+            new_folder = self.create_folder(target_parent_id, meta.get("name") or "Folder", account_email=account_email)
+            children = self.list_folder(file_id, account_email=account_email)
             for child in children.get("items", []):
-                self.copy_item(child["id"], new_folder["id"])
+                self.copy_item(child["id"], new_folder["id"], account_email=account_email)
         else:
             svc.files().copy(
                 fileId=file_id,
@@ -552,9 +556,11 @@ class UploadManager:
         self._jobs: dict[str, UploadJob] = {}
         self._job_order: list[str] = []
         self._lock = threading.Lock()
+        self._queue_cond = threading.Condition(self._lock)
+        self._pending_queue: list[str] = []
+        self._active_job_id: Optional[str] = None
         self._workers_cond = threading.Condition()
         self._default_workers: int = 4
-        self._queue: queue.Queue[str] = queue.Queue()
         self._thread_local = threading.local()
         self._load_history()
         self._worker = threading.Thread(target=self._run_loop, daemon=True)
@@ -716,10 +722,11 @@ class UploadManager:
             notify_on_done=notify_on_done,
             title=title,
         )
-        with self._lock:
+        with self._queue_cond:
             self._jobs[jid] = job
             self._job_order.insert(0, jid)
-        self._queue.put(jid)
+            self._pending_queue.append(jid)
+            self._queue_cond.notify_all()
         self._log("info", f"Đã thêm '{title}' vào hàng đợi tải lên → {target_folder_name}")
         self._emit_jobs()
         threading.Thread(target=self._prescan_local_stats, args=(job,), daemon=True).start()
@@ -763,7 +770,7 @@ class UploadManager:
             self._emit_jobs()
 
     def pause_job(self, job_id: str) -> bool:
-        with self._lock:
+        with self._queue_cond:
             job = self._jobs.get(job_id)
             if not job or job.status not in ("queued", "preparing", "uploading"):
                 return False
@@ -771,6 +778,8 @@ class UploadManager:
             job.status = "paused"
             job.speed_bps = 0.0
             job.eta_sec = 0.0
+            if job_id in self._pending_queue:
+                self._pending_queue.remove(job_id)
             for t in job.tasks:
                 if t.status in ("pending", "uploading"):
                     t.status = "paused"
@@ -781,7 +790,7 @@ class UploadManager:
         return True
 
     def resume_job(self, job_id: str) -> bool:
-        with self._lock:
+        with self._queue_cond:
             job = self._jobs.get(job_id)
             if not job or (job.status not in ("paused", "error") and job.failed_files <= 0):
                 return False
@@ -794,17 +803,50 @@ class UploadManager:
                 if not t.completed and t.status in ("paused", "error", "cancelled"):
                     t.status = "pending"
                     t.error_message = ""
+            if job_id not in self._pending_queue:
+                self._pending_queue.append(job_id)
+            self._queue_cond.notify_all()
             self._log("info", f"Tiếp tục tải lên: {job.title}")
-        self._queue.put(job_id)
+        self._emit_jobs()
+        return True
+
+    def prioritize_job(self, job_id: str, preempt: bool = False) -> bool:
+        """Move a queued/paused/error upload job to the front of the queue (optionally preempting active job)."""
+        preempt_active_id: Optional[str] = None
+        with self._queue_cond:
+            job = self._jobs.get(job_id)
+            if not job or job.status in ("done", "cancelled", "preparing", "uploading"):
+                return False
+            if job.status in ("paused", "error"):
+                job.pause_event.clear()
+                job.cancel_event.clear()
+                job.error_message = ""
+                job.failed_files = 0
+                job.status = "queued"
+                for t in job.tasks:
+                    if not t.completed and t.status in ("paused", "error", "cancelled"):
+                        t.status = "pending"
+                        t.error_message = ""
+            if job_id in self._pending_queue:
+                self._pending_queue.remove(job_id)
+            self._pending_queue.insert(0, job_id)
+            if preempt and self._active_job_id and self._active_job_id != job_id:
+                preempt_active_id = self._active_job_id
+            self._queue_cond.notify_all()
+        if preempt_active_id:
+            self.pause_job(preempt_active_id)
+        self._log("info", f"Ưu tiên tải lên trước: {job.title}")
         self._emit_jobs()
         return True
 
     def cancel_job(self, job_id: str) -> bool:
-        with self._lock:
+        with self._queue_cond:
             job = self._jobs.get(job_id)
             if not job:
                 return False
             job.cancel_event.set()
+            if job_id in self._pending_queue:
+                self._pending_queue.remove(job_id)
             if job.status in ("queued", "preparing", "uploading", "paused"):
                 job.status = "cancelled"
                 job.speed_bps = 0.0
@@ -956,13 +998,15 @@ class UploadManager:
 
     def _run_loop(self) -> None:
         while True:
-            job_id = self._queue.get()
-            job: Optional[UploadJob] = None
-            try:
-                with self._lock:
-                    job = self._jobs.get(job_id)
+            with self._queue_cond:
+                while not self._pending_queue:
+                    self._queue_cond.wait()
+                job_id = self._pending_queue.pop(0)
+                job = self._jobs.get(job_id)
                 if not job or job.cancel_event.is_set() or job.pause_event.is_set():
                     continue
+                self._active_job_id = job_id
+            try:
                 self._process_job(job)
             except Exception as exc:
                 if job:
@@ -971,7 +1015,9 @@ class UploadManager:
                     self._log("error", f"Lỗi tải lên '{job.title}': {exc}")
                     self._emit_jobs()
             finally:
-                self._queue.task_done()
+                with self._queue_cond:
+                    if self._active_job_id == job_id:
+                        self._active_job_id = None
 
     def _is_stopped(self, job: UploadJob) -> bool:
         return job.cancel_event.is_set() or job.pause_event.is_set()

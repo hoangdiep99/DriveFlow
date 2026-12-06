@@ -27,6 +27,7 @@ from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
 from core.notifier import notify_desktop, trigger_power_action
+from core.transfer import CrossAccountTransferManager
 from core.updater import (
     check_for_updates,
     download_installer,
@@ -74,6 +75,10 @@ class AppBridge:
             on_event=self._emit_to_ui,
             max_speed_mbps=float(self._settings.get("max_speed_mbps", 0) or 0),
         )
+        self._transfer = CrossAccountTransferManager(
+            auth=self._auth,
+            on_event=self._emit_to_ui,
+        )
         self._current_exp_folder_id = "root"
         self._current_exp_folder_name = "My Drive"
         self._notified_update_tag = ""
@@ -117,6 +122,7 @@ class AppBridge:
     def _auth_payload(self) -> dict[str, Any]:
         info = self._auth.get_account_info()
         info["has_credentials"] = self._auth.has_client_secret()
+        info["accounts"] = self._auth.list_accounts()
         return info
 
     def resume_interrupted_jobs(self) -> dict[str, int]:
@@ -143,6 +149,7 @@ class AppBridge:
             "auth": self._auth_payload(),
             "jobs": self._manager.get_all_jobs(),
             "upload_jobs": self._uploader.get_all_jobs(),
+            "transfer_jobs": self._transfer.get_all_jobs(),
             "logs": self._manager.get_recent_logs(),
             "login_guide_url": guide_file.as_uri() if guide_file.exists() else "",
         }
@@ -185,6 +192,11 @@ class AppBridge:
         if mode in ("auto", "standard", "fast", "max", "custom"):
             self._settings["speed_mode"] = mode
             save_settings(self._settings)
+            self._manager.set_tuning(
+                int(self._settings.get("custom_workers", 6) or 6),
+                int(self._settings.get("reserve_bandwidth_pct", 20) if self._settings.get("reserve_bandwidth_pct") is not None else 20),
+                speed_mode=mode,
+            )
 
     def set_auto_shutdown(self, mode: str) -> None:
         if mode in ("off", "sleep", "shutdown"):
@@ -235,6 +247,9 @@ class AppBridge:
             "upload_panel_height",
             "exp_last_stack",
             "exp_last_account",
+            "exp_view_layout",
+            "exp_dual_left_account",
+            "exp_dual_right_account",
         }
         changed = False
         for k, v in (patch or {}).items():
@@ -255,6 +270,7 @@ class AppBridge:
         self._manager.set_tuning(
             int(self._settings.get("custom_workers", 6) or 6),
             int(self._settings.get("reserve_bandwidth_pct", 20) if self._settings.get("reserve_bandwidth_pct") is not None else 20),
+            speed_mode=self._settings.get("speed_mode", "auto"),
         )
         set_autostart(bool(self._settings.get("auto_start_minimized", False)))
         return {"ok": True}
@@ -401,6 +417,9 @@ class AppBridge:
     def resume_job(self, job_id: str) -> bool:
         return self._manager.resume_job(job_id)
 
+    def prioritize_job(self, job_id: str, preempt: bool = False) -> bool:
+        return self._manager.prioritize_job(job_id, preempt=bool(preempt))
+
     def retry_failed(self, job_id: str) -> bool:
         return self._manager.retry_failed(job_id)
 
@@ -448,6 +467,7 @@ class AppBridge:
     def connect_oauth(self) -> dict[str, Any]:
         try:
             self._auth.connect_oauth()
+            self._cleaner.switch_account(self._auth.get_active_email())
             payload = self._auth_payload()
             self._emit_to_ui("auth", payload)
             self._cleaner.clear_cache()
@@ -457,33 +477,63 @@ class AppBridge:
             return {"ok": False, "error": str(exc)}
 
     def disconnect_oauth(self) -> dict[str, Any]:
-        self._auth.disconnect()
-        self._cleaner.cancel_scan()
-        self._cleaner.clear_cache()
-        payload = self._auth_payload()
-        self._emit_to_ui("auth", payload)
-        return {"ok": True, "auth": payload}
+        return self.remove_google_account("")
+
+    def list_google_accounts(self) -> dict[str, Any]:
+        return {"ok": True, "accounts": self._auth.list_accounts(), "active_email": self._auth.get_active_email()}
+
+    def add_google_account(self) -> dict[str, Any]:
+        return self.connect_oauth()
+
+    def switch_google_account(self, email: str) -> dict[str, Any]:
+        try:
+            self._auth.switch_account(email)
+            self._cleaner.cancel_scan()
+            self._cleaner.switch_account(self._auth.get_active_email())
+            payload = self._auth_payload()
+            self._emit_to_ui("auth", payload)
+            return {"ok": True, "auth": payload}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def remove_google_account(self, email: str = "") -> dict[str, Any]:
+        try:
+            self._cleaner.cancel_scan()
+            was_active = not email or email.strip().lower() == self._auth.get_active_email()
+            self._auth.remove_account(email)
+            new_active = self._auth.get_active_email()
+            if was_active:
+                self._cleaner.switch_account(new_active)
+            payload = self._auth_payload()
+            self._emit_to_ui("auth", payload)
+            return {"ok": True, "auth": payload}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     # --- Drive Explorer & Upload API ---
-    def explorer_quota(self) -> dict[str, Any]:
+    def explorer_quota(self, account_email: str = "") -> dict[str, Any]:
         try:
-            return {"ok": True, "info": self._explorer.get_storage_info()}
+            return {"ok": True, "info": self._explorer.get_storage_info(account_email=account_email)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_tree_children(self, folder_id: str = "root") -> dict[str, Any]:
+    def explorer_tree_children(self, folder_id: str = "root", account_email: str = "") -> dict[str, Any]:
         try:
-            return {"ok": True, "folders": self._explorer.list_subfolders(folder_id or "root")}
+            return {
+                "ok": True,
+                "folders": self._explorer.list_subfolders(folder_id or "root", account_email=account_email),
+            }
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_list(self, folder_id: str = "root", search_query: str = "") -> dict[str, Any]:
+    def explorer_list(self, folder_id: str = "root", search_query: str = "", account_email: str = "") -> dict[str, Any]:
         try:
             target = parse_single_link(folder_id) if "drive.google.com" in folder_id else None
             fid = target.item_id if target else (folder_id or "root")
-            data = self._explorer.list_folder(fid, search_query)
-            self._current_exp_folder_id = data["folder_id"]
-            self._current_exp_folder_name = data["folder_name"]
+            data = self._explorer.list_folder(fid, search_query, account_email=account_email)
+            if not account_email or account_email == self._auth.get_active_email():
+                self._current_exp_folder_id = data["folder_id"]
+                self._current_exp_folder_name = data["folder_name"]
             return {"ok": True, "data": data}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -578,13 +628,14 @@ class AppBridge:
         )
         return {"ok": True, "choice": chosen, "remembered": bool(remember)}
 
-    def explorer_mkdir(self, parent_id: str, name: str) -> dict[str, Any]:
+    def explorer_mkdir(self, parent_id: str, name: str, account_email: str = "") -> dict[str, Any]:
         try:
             if not name.strip():
                 return {"ok": False, "error": "Tên thư mục không được trống."}
             pid = parent_id or "root"
-            created = self._explorer.create_folder(pid, name.strip())
-            self._cleaner.sync_cache_add_folder(created, pid)
+            created = self._explorer.create_folder(pid, name.strip(), account_email=account_email)
+            if not account_email or account_email == self._auth.get_active_email():
+                self._cleaner.sync_cache_add_folder(created, pid)
             folder_item = {
                 "id": created["id"],
                 "name": created.get("name", name.strip()),
@@ -601,31 +652,33 @@ class AppBridge:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_share(self, file_id: str) -> dict[str, Any]:
+    def explorer_share(self, file_id: str, account_email: str = "") -> dict[str, Any]:
         try:
-            link = self._explorer.get_or_create_share_link(file_id)
+            link = self._explorer.get_or_create_share_link(file_id, account_email=account_email)
             pyperclip.copy(link)
             return {"ok": True, "link": link}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_rename(self, file_id: str, new_name: str) -> dict[str, Any]:
+    def explorer_rename(self, file_id: str, new_name: str, account_email: str = "") -> dict[str, Any]:
         try:
-            self._explorer.rename_item(file_id, new_name)
-            self._cleaner.sync_cache_rename(file_id, new_name.strip())
+            self._explorer.rename_item(file_id, new_name, account_email=account_email)
+            if not account_email or account_email == self._auth.get_active_email():
+                self._cleaner.sync_cache_rename(file_id, new_name.strip())
             return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_trash(self, file_id: str) -> dict[str, Any]:
+    def explorer_trash(self, file_id: str, account_email: str = "") -> dict[str, Any]:
         try:
-            self._explorer.trash_item(file_id)
-            self._cleaner.sync_cache_trash([file_id])
+            self._explorer.trash_item(file_id, account_email=account_email)
+            if not account_email or account_email == self._auth.get_active_email():
+                self._cleaner.sync_cache_trash([file_id])
             return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_trash_many(self, file_ids: list[str]) -> dict[str, Any]:
+    def explorer_trash_many(self, file_ids: list[str], account_email: str = "") -> dict[str, Any]:
         ids = [x for x in (file_ids or []) if x]
         if not ids:
             return {"ok": False}
@@ -636,7 +689,7 @@ class AppBridge:
             trashed_ok: list[str] = []
             for idx, fid in enumerate(ids, 1):
                 try:
-                    self._explorer.trash_item(fid)
+                    self._explorer.trash_item(fid, account_email=account_email)
                     trashed_ok.append(fid)
                     if len(ids) > 1:
                         self._emit_to_ui(
@@ -645,11 +698,11 @@ class AppBridge:
                         )
                 except Exception as exc:
                     err_msg = str(exc)
-            if trashed_ok:
+            if trashed_ok and (not account_email or account_email == self._auth.get_active_email()):
                 self._cleaner.sync_cache_trash(trashed_ok)
             self._emit_to_ui(
                 "explorer_op",
-                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+                {"busy": False, "done": True, "refresh": True, "error": err_msg, "account_email": account_email},
             )
 
         threading.Thread(target=_run, daemon=True).start()
@@ -996,6 +1049,9 @@ class AppBridge:
     def upload_resume(self, job_id: str) -> bool:
         return self._uploader.resume_job(job_id)
 
+    def upload_prioritize(self, job_id: str, preempt: bool = False) -> bool:
+        return self._uploader.prioritize_job(job_id, preempt=bool(preempt))
+
     def upload_cancel(self, job_id: str) -> bool:
         return self._uploader.cancel_job(job_id)
 
@@ -1007,6 +1063,50 @@ class AppBridge:
 
     def upload_get_job_files(self, job_id: str) -> dict[str, Any]:
         return self._uploader.get_job_files(job_id)
+
+    # --- Cross-Account Drive Transfer API ---
+    def transfer_start(
+        self,
+        src_email: str,
+        dst_email: str,
+        items: list[dict[str, Any]],
+        dst_folder_id: str = "root",
+        dst_folder_name: str = "My Drive",
+        mode: str = "copy",
+        conflict_mode: str = "skip",
+    ) -> dict[str, Any]:
+        if not src_email or not dst_email:
+            return {"ok": False, "error": "Vui lòng chọn đầy đủ tài khoản nguồn và tài khoản đích."}
+        if not items:
+            return {"ok": False, "error": "Chưa chọn file hoặc thư mục nào để chuyển."}
+        if (dst_folder_id or "root") in VIRTUAL_ROOTS:
+            return {"ok": False, "error": "Vui lòng chọn thư mục đích hợp lệ (Drive của tôi hoặc Shared Drive)."}
+        job = self._transfer.enqueue(
+            src_email=src_email,
+            dst_email=dst_email,
+            items=items,
+            dst_folder_id=dst_folder_id or "root",
+            dst_folder_name=dst_folder_name or "My Drive",
+            mode=mode,
+            conflict_mode=conflict_mode,
+            notify_on_done=bool(self._settings.get("notify_on_done", True)),
+        )
+        return {"ok": True, "job": job}
+
+    def transfer_pause(self, job_id: str) -> bool:
+        return self._transfer.pause_job(job_id)
+
+    def transfer_resume(self, job_id: str) -> bool:
+        return self._transfer.resume_job(job_id)
+
+    def transfer_prioritize(self, job_id: str, preempt: bool = False) -> bool:
+        return self._transfer.prioritize_job(job_id, preempt=bool(preempt))
+
+    def transfer_cancel(self, job_id: str) -> bool:
+        return self._transfer.cancel_job(job_id)
+
+    def transfer_clear_completed(self) -> None:
+        self._transfer.clear_completed()
 
     # --- Storage Cleaner API ---
     def cleaner_get_cached(self) -> dict[str, Any]:
@@ -1159,6 +1259,7 @@ def main() -> None:
     def on_closing() -> bool:
         bridge._manager.flush_history()
         bridge._uploader.flush_history()
+        bridge._transfer.flush_history()
         bridge._save_window_geometry()
         if (
             platform.system() != "Darwin"

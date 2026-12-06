@@ -310,8 +310,44 @@ class DriveCleaner:
         self._search_folders: dict[str, dict[str, Any]] = {}
         self._search_trail_cache: dict[str, tuple[str, list[dict[str, str]]]] = {}
         cfg_dir = getattr(auth, "config_dir", None) or get_config_dir()
-        self._cache_path = Path(cache_path) if cache_path is not None else (cfg_dir / "cleaner_cache.json.gz")
+        self._explicit_cache_path = cache_path is not None
+        self._default_cache_path = Path(cache_path) if cache_path is not None else (cfg_dir / "cleaner_cache.json.gz")
+        self._cache_path = self._resolve_account_cache_path(getattr(auth, "get_active_email", lambda: "")())
         self._cache_loaded = False
+
+    def _resolve_account_cache_path(self, email: str) -> Path:
+        if self._explicit_cache_path:
+            return self._default_cache_path
+        clean_email = "".join(ch if ch.isalnum() or ch in "._@-" else "_" for ch in (email or "").strip().lower())
+        if not clean_email:
+            return self._default_cache_path
+        cfg_dir = getattr(self.auth, "config_dir", None) or get_config_dir()
+        acc_cache = cfg_dir / f"cleaner_cache_{clean_email}.json.gz"
+        if not acc_cache.exists() and self._default_cache_path.exists():
+            try:
+                import shutil
+                shutil.copy2(self._default_cache_path, acc_cache)
+            except Exception:
+                pass
+        return acc_cache
+
+    def switch_account(self, email: str) -> None:
+        """Switch in-memory & on-disk cleaner index to the specified Google account."""
+        new_path = self._resolve_account_cache_path(email)
+        with self._lock:
+            self._cancel_event.set()
+            self._raw_items = []
+            self._quota_info = {}
+            self._root_id = None
+            self._change_token = ""
+            self._last_result = None
+            self._search_dirty = True
+            self._search_index = []
+            self._search_folders = {}
+            self._search_trail_cache = {}
+            self._cache_path = new_path
+            self._cache_loaded = False
+        self._ensure_cache_loaded()
 
     def _save_cache(
         self,

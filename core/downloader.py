@@ -305,7 +305,24 @@ class DownloadManager:
         self._jobs: dict[str, DownloadJob] = {}
         self._job_order: list[str] = []
         self._lock = threading.Lock()
-        self._queue: queue.Queue[tuple[str, bool]] = queue.Queue()
+        self._queue_cond = threading.Condition(self._lock)
+        self._pending_queue: list[tuple[str, bool]] = []
+        self._active_job_id: Optional[str] = None
+        mgr_self = self
+
+        class _QueueCompat:
+            def empty(self) -> bool:
+                with mgr_self._queue_cond:
+                    return not mgr_self._pending_queue
+
+            def join(self) -> None:
+                with mgr_self._queue_cond:
+                    while mgr_self._pending_queue or mgr_self._active_job_id is not None:
+                        mgr_self._queue_cond.wait(timeout=0.5)
+
+        self._queue = _QueueCompat()
+        self._workers_cond = threading.Condition()
+        self._live_workers: int = self.custom_workers
         self._thread_local = threading.local()
         self._load_history()
         self._worker = threading.Thread(target=self._run_loop, daemon=True)
@@ -315,9 +332,45 @@ class DownloadManager:
         self._user_max_mbps = max(0.0, float(mbps or 0))
         self.limiter.set_limit_mbps(self._user_max_mbps)
 
-    def set_tuning(self, custom_workers: int, reserve_pct: int) -> None:
-        self.custom_workers = max(1, min(16, int(custom_workers or 6)))
+    def set_tuning(
+        self, custom_workers: int, reserve_pct: int, speed_mode: Optional[str] = None
+    ) -> None:
+        """Dynamically update download concurrency & speed mode for active and queued jobs."""
+        new_custom = max(1, min(16, int(custom_workers or 6)))
+        self.custom_workers = new_custom
         self.reserve_bandwidth_pct = max(0, min(60, int(reserve_pct if reserve_pct is not None else 20)))
+
+        active_downloading = False
+        old_workers = self._live_workers
+        target_workers = old_workers
+        with self._lock:
+            for job in self._jobs.values():
+                if job.status in ("queued", "scanning", "downloading", "paused"):
+                    if speed_mode:
+                        job.speed_mode = speed_mode
+            active_job = self._jobs.get(self._active_job_id or "") if self._active_job_id else None
+            if active_job and active_job.status == "downloading":
+                active_downloading = True
+                eff_mode = speed_mode or active_job.speed_mode
+                if eff_mode == "custom":
+                    target_workers = new_custom
+                elif eff_mode in SPEED_WORKERS:
+                    target_workers = SPEED_WORKERS[eff_mode]
+                else:
+                    target_workers = new_custom if speed_mode == "custom" else max(1, min(16, old_workers))
+            elif (speed_mode or "") == "custom":
+                target_workers = new_custom
+            elif speed_mode and speed_mode in SPEED_WORKERS:
+                target_workers = SPEED_WORKERS[speed_mode]
+
+        self._live_workers = max(1, min(16, target_workers))
+        with self._workers_cond:
+            self._workers_cond.notify_all()
+        if active_downloading and self._live_workers != old_workers:
+            self._log(
+                "info",
+                f"Đã cập nhật số luồng tải xuống thành {self._live_workers} luồng (áp dụng ngay).",
+            )
 
     def _probe_auto_bandwidth(self) -> tuple[int, float]:
         """Measure true wire throughput to Google CDN (excluding handshake latency) and reserve headroom."""
@@ -589,7 +642,7 @@ class DownloadManager:
         selected_ids: Optional[set[str]] = None,
     ) -> list[dict[str, Any]]:
         added: list[dict[str, Any]] = []
-        with self._lock:
+        with self._queue_cond:
             for t in targets:
                 jid = uuid.uuid4().hex[:10]
                 job = DownloadJob(
@@ -606,14 +659,15 @@ class DownloadManager:
                 )
                 self._jobs[jid] = job
                 self._job_order.insert(0, jid)
-                self._queue.put((jid, False))
+                self._pending_queue.append((jid, False))
                 added.append(job.to_dict())
+            self._queue_cond.notify_all()
         self._log("info", f"Đã thêm {len(added)} link vào hàng đợi.")
         self._emit_jobs()
         return added
 
     def pause_job(self, job_id: str) -> bool:
-        with self._lock:
+        with self._queue_cond:
             job = self._jobs.get(job_id)
             if not job or job.status not in ("queued", "scanning", "downloading"):
                 return False
@@ -621,28 +675,58 @@ class DownloadManager:
             job.status = "paused"
             job.speed_bps = 0.0
             job.eta_sec = 0.0
+            self._pending_queue = [(j, r) for j, r in self._pending_queue if j != job_id]
             for t in job.tasks:
                 if t.status in ("pending", "downloading"):
                     t.status = "paused"
             self._log("warn", f"Đã tạm dừng (giữ file .part): {job.title}")
+        with self._workers_cond:
+            self._workers_cond.notify_all()
         self._emit_jobs()
         return True
 
     def resume_job(self, job_id: str) -> bool:
-        with self._lock:
+        with self._queue_cond:
             job = self._jobs.get(job_id)
             if not job or job.status != "paused":
                 return False
             job.pause_event.clear()
             job.cancel_event.clear()
             job.status = "queued"
-            self._queue.put((job_id, False))
+            if not any(j == job_id for j, _ in self._pending_queue):
+                self._pending_queue.append((job_id, False))
+            self._queue_cond.notify_all()
             self._log("info", f"Tiếp tục tải: {job.title}")
         self._emit_jobs()
         return True
 
+    def prioritize_job(self, job_id: str, preempt: bool = False) -> bool:
+        """Move a queued/paused/error download job to the front of the queue (optionally preempting active job)."""
+        preempt_active_id: Optional[str] = None
+        with self._queue_cond:
+            job = self._jobs.get(job_id)
+            if not job or job.status in ("done", "cancelled", "scanning", "downloading"):
+                return False
+            retry_only = False
+            if job.status in ("paused", "error"):
+                job.pause_event.clear()
+                job.cancel_event.clear()
+                retry_only = job.status == "error" and len(job.failed_tasks) > 0
+                job.error_message = ""
+                job.status = "queued"
+            self._pending_queue = [(j, r) for j, r in self._pending_queue if j != job_id]
+            self._pending_queue.insert(0, (job_id, retry_only))
+            if preempt and self._active_job_id and self._active_job_id != job_id:
+                preempt_active_id = self._active_job_id
+            self._queue_cond.notify_all()
+        if preempt_active_id:
+            self.pause_job(preempt_active_id)
+        self._log("info", f"Ưu tiên tải trước: {job.title}")
+        self._emit_jobs()
+        return True
+
     def retry_failed(self, job_id: str) -> bool:
-        with self._lock:
+        with self._queue_cond:
             job = self._jobs.get(job_id)
             if not job or (not job.failed_tasks and job.status != "error"):
                 return False
@@ -651,7 +735,9 @@ class DownloadManager:
             job.error_message = ""
             job.status = "queued"
             retry_only = len(job.failed_tasks) > 0
-            self._queue.put((job_id, retry_only))
+            self._pending_queue = [(j, r) for j, r in self._pending_queue if j != job_id]
+            self._pending_queue.append((job_id, retry_only))
+            self._queue_cond.notify_all()
             if retry_only:
                 self._log("info", f"Thử lại {len(job.failed_tasks)} file lỗi cho '{job.title}'")
             else:
@@ -660,12 +746,13 @@ class DownloadManager:
         return True
 
     def cancel_job(self, job_id: str) -> bool:
-        with self._lock:
+        with self._queue_cond:
             job = self._jobs.get(job_id)
             if not job:
                 return False
             was_paused = job.status == "paused"
             job.cancel_event.set()
+            self._pending_queue = [(j, r) for j, r in self._pending_queue if j != job_id]
             if job.status in ("queued", "scanning", "downloading", "paused"):
                 job.status = "cancelled"
                 job.speed_bps = 0.0
@@ -679,6 +766,8 @@ class DownloadManager:
                             part_path.with_name(part_path.name + ".meta").unlink(missing_ok=True)
                             part_path.with_name(part_path.name + ".meta.tmp").unlink(missing_ok=True)
                 self._log("warn", f"Huỷ tức thì: {job.title or job.target.item_id}")
+        with self._workers_cond:
+            self._workers_cond.notify_all()
         self._emit_jobs()
         return True
 
@@ -687,9 +776,12 @@ class DownloadManager:
             job = self._jobs.get(job_id)
             if job and job.status in ("queued", "scanning", "downloading"):
                 job.cancel_event.set()
+            self._pending_queue = [(j, r) for j, r in self._pending_queue if j != job_id]
             self._jobs.pop(job_id, None)
             if job_id in self._job_order:
                 self._job_order.remove(job_id)
+        with self._workers_cond:
+            self._workers_cond.notify_all()
         self._emit_jobs()
 
     def clear_completed(self) -> None:
@@ -815,13 +907,16 @@ class DownloadManager:
 
     def _run_loop(self) -> None:
         while True:
-            job_id, retry_only = self._queue.get()
-            job: Optional[DownloadJob] = None
-            try:
-                with self._lock:
-                    job = self._jobs.get(job_id)
+            with self._queue_cond:
+                while not self._pending_queue:
+                    self._queue_cond.wait()
+                job_id, retry_only = self._pending_queue.pop(0)
+                job = self._jobs.get(job_id)
                 if not job or job.cancel_event.is_set() or job.pause_event.is_set():
+                    self._queue_cond.notify_all()
                     continue
+                self._active_job_id = job_id
+            try:
                 self._process_job(job, retry_only=retry_only)
             except Exception as exc:
                 if job:
@@ -830,7 +925,10 @@ class DownloadManager:
                     self._log("error", f"Lỗi tải {job.title}: {exc}")
                     self._emit_jobs()
             finally:
-                self._queue.task_done()
+                with self._queue_cond:
+                    if self._active_job_id == job_id:
+                        self._active_job_id = None
+                    self._queue_cond.notify_all()
 
     def _is_stopped(self, job: DownloadJob) -> bool:
         return job.cancel_event.is_set() or job.pause_event.is_set()
@@ -1033,6 +1131,7 @@ class DownloadManager:
         else:
             workers = SPEED_WORKERS.get(job.speed_mode, 6)
             self.limiter.set_limit_mbps(self._user_max_mbps)
+        self._live_workers = max(1, min(16, int(workers or 6)))
         progress_lock = threading.Lock()
         transfer_start = time.time()
         last_emit = [transfer_start]
@@ -1067,42 +1166,77 @@ class DownloadManager:
                     self._emit_jobs(force_save=False)
 
         total_tasks = len(final_tasks)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            future_map = {
-                pool.submit(
-                    self._download_one,
-                    job,
-                    t,
-                    api_key,
-                    on_chunk,
-                    self.choose_stream_count(t.size, workers, total_tasks),
-                ): t
-                for t in final_tasks
-            }
-            for fut in as_completed(future_map):
-                task = future_map[fut]
-                if self._is_stopped(job):
-                    break
-                ok, err = fut.result()
-                with progress_lock:
-                    if ok:
-                        job.completed_files += 1
-                        task.status = "done"
-                        task.error_message = ""
-                    else:
-                        if job.cancel_event.is_set():
-                            task.status = "cancelled"
-                        elif job.pause_event.is_set():
-                            task.status = "paused"
-                        else:
-                            task.status = "error"
-                            task.error_message = err or f"Lỗi tải '{task.name}'"
-                            job.failed_files += 1
-                            job.failed_tasks.append(task)
-                            if err:
-                                self._log("error", err)
-                    job.elapsed_sec = prev_elapsed + (time.time() - start_time)
-                self._save_history(force=False)
+        max_pool_workers = 16
+        pending_idx = 0
+        active_futures: dict[Any, FileTask] = {}
+
+        def _on_future_done(_fut: Any) -> None:
+            with self._workers_cond:
+                self._workers_cond.notify_all()
+
+        with ThreadPoolExecutor(max_workers=max_pool_workers) as pool:
+            try:
+                while True:
+                    done_batch: list[tuple[Any, FileTask]] = []
+                    with self._workers_cond:
+                        while not self._is_stopped(job):
+                            limit = max(1, min(max_pool_workers, int(self._live_workers or 6)))
+                            if pending_idx >= total_tasks or len(active_futures) >= limit:
+                                break
+                            t = final_tasks[pending_idx]
+                            pending_idx += 1
+                            fut = pool.submit(
+                                self._download_one,
+                                job,
+                                t,
+                                api_key,
+                                on_chunk,
+                                self.choose_stream_count(t.size, limit, total_tasks),
+                            )
+                            active_futures[fut] = t
+                            fut.add_done_callback(_on_future_done)
+
+                        for f in list(active_futures.keys()):
+                            if f.done():
+                                done_batch.append((f, active_futures.pop(f)))
+
+                        should_stop = self._is_stopped(job)
+                        finished_all = pending_idx >= total_tasks and not active_futures
+                        if not done_batch and not should_stop and not finished_all:
+                            self._workers_cond.wait(timeout=0.5)
+
+                    for fut, task in done_batch:
+                        try:
+                            ok, err = fut.result()
+                        except Exception as exc:
+                            ok, err = False, str(exc)
+                        with progress_lock:
+                            if ok:
+                                job.completed_files += 1
+                                task.status = "done"
+                                task.error_message = ""
+                            else:
+                                if job.cancel_event.is_set():
+                                    task.status = "cancelled"
+                                elif job.pause_event.is_set():
+                                    task.status = "paused"
+                                else:
+                                    task.status = "error"
+                                    task.error_message = err or f"Lỗi tải '{task.name}'"
+                                    job.failed_files += 1
+                                    job.failed_tasks.append(task)
+                                    if err:
+                                        self._log("error", err)
+                            job.elapsed_sec = prev_elapsed + (time.time() - start_time)
+
+                    if done_batch:
+                        self._emit_jobs(force_save=False)
+
+                    if self._is_stopped(job) or (pending_idx >= total_tasks and not active_futures):
+                        break
+            finally:
+                for f in list(active_futures.keys()):
+                    f.cancel()
 
         job.speed_bps = 0.0
         job.eta_sec = 0.0
@@ -1129,7 +1263,9 @@ class DownloadManager:
             if job.notify_on_done:
                 notify_desktop("DriveFlow — Tải xong", msg)
         self._emit_jobs()
-        if self._queue.empty():
+        with self._queue_cond:
+            is_empty = not self._pending_queue
+        if is_empty:
             self.on_event("queue_idle", {"status": job.status})
 
     def _api_get_json(

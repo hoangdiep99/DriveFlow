@@ -1780,14 +1780,14 @@ def test_save_user_settings_updates_upload_workers_and_mkdir_shape(tmp_path):
 
     class DummyDl:
         def set_speed_limit_mbps(self, v): calls["dl_mbps"] = v
-        def set_tuning(self, w, r): calls["dl_tuning"] = (w, r)
+        def set_tuning(self, w, r, speed_mode=None): calls["dl_tuning"] = (w, r, speed_mode)
 
     class DummyUp:
         def set_speed_limit_mbps(self, v): calls["up_mbps"] = v
         def set_upload_workers(self, w): calls["up_workers"] = w
 
     class DummyExplorer:
-        def create_folder(self, pid, name):
+        def create_folder(self, pid, name, account_email=""):
             return {
                 "id": "new_fid_123",
                 "name": name,
@@ -1863,6 +1863,309 @@ def test_upload_emits_explorer_item_added_on_completion(tmp_path):
     assert it["is_folder"] is False
     assert it["size"] == 8
     assert it["thumbnailLink"] == "https://lh3.googleusercontent.com/thumb=s220"
+
+
+def test_multi_account_auth_switch_and_remove(tmp_path: Path, monkeypatch):
+    from google.oauth2.credentials import Credentials
+    from core.drive_auth import DriveAuthManager
+
+    monkeypatch.setattr("core.drive_auth.get_config_dir", lambda: tmp_path)
+    auth = DriveAuthManager(project_root=tmp_path)
+
+    c1 = Credentials(token="tok_a1", refresh_token="ref_a1")
+    c2 = Credentials(token="tok_b2", refresh_token="ref_b2")
+    with auth._lock:
+        auth._creds = c1
+        auth._active_email = "studio1@gmail.com"
+        auth._account_creds["studio1@gmail.com"] = c1
+        auth._account_profiles["studio1@gmail.com"] = {"email": "studio1@gmail.com", "name": "Studio 1"}
+        auth._account_order = ["studio1@gmail.com", "studio2@gmail.com"]
+        auth._account_creds["studio2@gmail.com"] = c2
+        auth._account_profiles["studio2@gmail.com"] = {"email": "studio2@gmail.com", "name": "Studio 2"}
+        auth._save_token(c1, email="studio1@gmail.com")
+        auth._save_token(c2, email="studio2@gmail.com")
+        auth._save_accounts_index()
+
+    accounts = auth.list_accounts()
+    assert len(accounts) == 2
+    assert accounts[0]["email"] == "studio1@gmail.com" and accounts[0]["active"] is True
+    assert accounts[1]["email"] == "studio2@gmail.com" and accounts[1]["active"] is False
+
+    # Per-account access token works independently of active account
+    assert auth.get_access_token_for_account("studio2@gmail.com") == "tok_b2"
+
+    # Switch active account -> studio2 becomes active and persists across reload
+    auth.switch_account("studio2@gmail.com")
+    assert auth.get_active_email() == "studio2@gmail.com"
+    assert auth.get_access_token() == "tok_b2"
+
+    # Remove studio2 -> falls back cleanly to studio1
+    res = auth.remove_account("studio2@gmail.com")
+    assert auth.get_active_email() == "studio1@gmail.com"
+    assert len(res["accounts"]) == 1
+    assert not (auth.accounts_dir / "studio2@gmail.com.json").exists()
+
+
+def test_download_manager_live_worker_scaling_and_priority(tmp_path: Path):
+    import threading
+    from core.downloader import DownloadJob, DownloadManager
+    from core.drive_parser import DriveTarget
+
+    class StubAuth:
+        def is_connected(self):
+            return False
+
+    events = []
+    mgr = DownloadManager(
+        auth=StubAuth(),
+        on_event=lambda et, p: events.append((et, p)),
+        get_api_key=lambda: "",
+        custom_workers=4,
+        history_path=tmp_path / "dl_hist.json",
+    )
+
+    # Dynamic live worker scaling without restart
+    mgr.set_tuning(12, 15, speed_mode="custom")
+    assert mgr.custom_workers == 12
+    assert mgr._live_workers == 12
+    mgr.set_tuning(12, 15, speed_mode="standard")
+    assert mgr._live_workers == 3
+
+    # Priority queue reordering and preemption (verified deterministically while worker holds j1)
+    gate = threading.Event()
+    started_j1 = threading.Event()
+    dispatched = []
+
+    def _fake_process(j, retry_only=False):
+        dispatched.append(j.job_id)
+        if j.job_id == "j1":
+            started_j1.set()
+            gate.wait(timeout=3.0)
+
+    mgr._process_job = _fake_process
+
+    t1 = DriveTarget(original_url="https://drive.google.com/file/d/id1", item_id="id1", kind_hint="file")
+    t2 = DriveTarget(original_url="https://drive.google.com/file/d/id2", item_id="id2", kind_hint="file")
+    t3 = DriveTarget(original_url="https://drive.google.com/file/d/id3", item_id="id3", kind_hint="file")
+    j1 = DownloadJob(job_id="j1", target=t1, dest_root=str(tmp_path), status="downloading", pause_event=threading.Event())
+    j2 = DownloadJob(job_id="j2", target=t2, dest_root=str(tmp_path), status="queued", pause_event=threading.Event())
+    j3 = DownloadJob(job_id="j3", target=t3, dest_root=str(tmp_path), status="queued", pause_event=threading.Event())
+
+    with mgr._queue_cond:
+        mgr._jobs = {"j1": j1, "j2": j2, "j3": j3}
+        mgr._job_order = ["j3", "j2", "j1"]
+        mgr._pending_queue = [("j1", False), ("j2", False), ("j3", False)]
+        mgr._queue_cond.notify_all()
+
+    assert started_j1.wait(timeout=2.0)
+    # While worker is busy inside j1, prioritize j3 without preempt -> j3 moves ahead of j2
+    assert mgr.prioritize_job("j3", preempt=False) is True
+    with mgr._queue_cond:
+        assert [x[0] for x in mgr._pending_queue] == ["j3", "j2"]
+    assert not j1.pause_event.is_set()
+
+    # Now prioritize j2 WITH preempt -> j2 moves to front AND j1 is paused
+    assert mgr.prioritize_job("j2", preempt=True) is True
+    with mgr._queue_cond:
+        assert [x[0] for x in mgr._pending_queue] == ["j2", "j3"]
+    assert j1.pause_event.is_set()
+    assert j1.status == "paused"
+    gate.set()
+    mgr._queue.join()
+    assert dispatched == ["j1", "j2", "j3"]
+
+
+def test_upload_manager_prioritize_job(tmp_path: Path):
+    import threading
+    from core.uploader import UploadJob, UploadManager
+
+    class StubAuth:
+        def is_connected(self):
+            return False
+
+    events = []
+    mgr = UploadManager(
+        auth=StubAuth(),
+        on_event=lambda et, p: events.append((et, p)),
+        history_path=tmp_path / "up_hist.json",
+    )
+
+    gate = threading.Event()
+    started_u1 = threading.Event()
+    dispatched = []
+
+    def _fake_up(j):
+        dispatched.append(j.job_id)
+        if j.job_id == "u1":
+            started_u1.set()
+            gate.wait(timeout=3.0)
+
+    mgr._process_job = _fake_up
+
+    u1 = UploadJob(job_id="u1", title="Up 1", local_paths=[], target_folder_id="root", target_folder_name="My Drive", status="uploading", pause_event=threading.Event())
+    u2 = UploadJob(job_id="u2", title="Up 2", local_paths=[], target_folder_id="root", target_folder_name="My Drive", status="queued", pause_event=threading.Event())
+    u3 = UploadJob(job_id="u3", title="Up 3", local_paths=[], target_folder_id="root", target_folder_name="My Drive", status="queued", pause_event=threading.Event())
+    with mgr._queue_cond:
+        mgr._jobs = {"u1": u1, "u2": u2, "u3": u3}
+        mgr._job_order = ["u3", "u2", "u1"]
+        mgr._pending_queue = ["u1", "u2", "u3"]
+        mgr._queue_cond.notify_all()
+
+    assert started_u1.wait(timeout=2.0)
+    assert mgr.prioritize_job("u3", preempt=True) is True
+    with mgr._queue_cond:
+        assert list(mgr._pending_queue) == ["u3", "u2"]
+    assert u1.pause_event.is_set()
+    assert u1.status == "paused"
+    gate.set()
+    # Wait briefly for worker to finish u3 & u2 in prioritized order
+    for _ in range(40):
+        if len(dispatched) == 3:
+            break
+        threading.Event().wait(0.05)
+    assert dispatched == ["u1", "u3", "u2"]
+
+
+def test_cross_account_transfer_copy_fallback_and_move(tmp_path: Path):
+    import threading
+    from core.transfer import CrossAccountTransferManager, TransferFileTask, TransferJob
+
+    calls = {"perms_create": [], "perms_delete": [], "copy": [], "trash": []}
+
+    class Exec:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def execute(self):
+            return self._fn()
+
+    class SrcFiles:
+        def update(self, fileId, body, supportsAllDrives=True):
+            calls["trash"].append((fileId, body))
+            return Exec(lambda: {"id": fileId})
+
+    class SrcPerms:
+        def create(self, fileId, body, **kwargs):
+            calls["perms_create"].append((fileId, body))
+            return Exec(lambda: {"id": "perm_tmp_1"})
+
+        def delete(self, fileId, permissionId, **kwargs):
+            calls["perms_delete"].append((fileId, permissionId))
+            return Exec(lambda: {})
+
+    class SrcSvc:
+        def permissions(self):
+            return SrcPerms()
+
+        def files(self):
+            return SrcFiles()
+
+    class DstFiles:
+        def __init__(self, fail_copy=False):
+            self.fail_copy = fail_copy
+
+        def copy(self, fileId, body, **kwargs):
+            def _do():
+                if self.fail_copy:
+                    raise RuntimeError("403 Forbidden cross-domain copy")
+                calls["copy"].append((fileId, body))
+                return {
+                    "id": "dst_copied_1",
+                    "name": body["name"],
+                    "mimeType": "image/jpeg",
+                    "size": "1024",
+                    "modifiedTime": "2026-12-06T08:00:00Z",
+                    "webViewLink": "https://drive.google.com/file/d/dst_copied_1/view",
+                    "thumbnailLink": "",
+                    "hasThumbnail": False,
+                }
+            return Exec(_do)
+
+    class DstSvc:
+        def __init__(self, fail_copy=False):
+            self.fail_copy = fail_copy
+
+        def files(self):
+            return DstFiles(self.fail_copy)
+
+    class StubAuth:
+        def __init__(self, fail_copy=False):
+            self.fail_copy = fail_copy
+
+        def get_service_for_account(self, email):
+            return SrcSvc() if email == "src@gmail.com" else DstSvc(self.fail_copy)
+
+    events = []
+    # 1) Server-side copy in MOVE mode
+    mgr = CrossAccountTransferManager(
+        auth=StubAuth(fail_copy=False),
+        on_event=lambda et, p: events.append((et, p)),
+        history_path=tmp_path / "tr_hist.json",
+    )
+    job = TransferJob(
+        job_id="tr1",
+        src_email="src@gmail.com",
+        dst_email="dst@gmail.com",
+        items=[],
+        dst_folder_id="dst_dir",
+        dst_folder_name="Dst",
+        mode="move",
+        conflict_mode="skip",
+    )
+    task = TransferFileTask(
+        src_id="src_f1",
+        name="wedding.jpg",
+        mime_type="image/jpeg",
+        size=1024,
+        src_parent_id="root",
+        dst_parent_id="dst_dir",
+        relative_path="wedding.jpg",
+    )
+    status, err = mgr._transfer_one(job, task, {"dst_dir": {}}, threading.Lock(), lambda b, c: None)
+    assert status == "ok" and err == ""
+    assert task.method == "server_copy"
+    assert calls["perms_create"][0][1]["emailAddress"] == "dst@gmail.com"
+    assert calls["perms_delete"] == [("src_f1", "perm_tmp_1")]
+    assert calls["copy"] == [("src_f1", {"name": "wedding.jpg", "parents": ["dst_dir"]})]
+    assert calls["trash"] == [("src_f1", {"trashed": True})]
+    added = [p for et, p in events if et == "explorer_item_added"]
+    assert len(added) == 1 and added[0]["account_email"] == "dst@gmail.com"
+
+    # 2) Blocked server-side copy -> fallback to _stream_bridge_copy
+    mgr2 = CrossAccountTransferManager(
+        auth=StubAuth(fail_copy=True),
+        on_event=lambda et, p: events.append((et, p)),
+        history_path=tmp_path / "tr_hist2.json",
+    )
+    mgr2._stream_bridge_copy = lambda j, t, tn, rp: {
+        "id": "dst_stream_1",
+        "name": tn,
+        "mimeType": "image/jpeg",
+        "size": "1024",
+    }
+    job2 = TransferJob(
+        job_id="tr2",
+        src_email="src@gmail.com",
+        dst_email="dst@gmail.com",
+        items=[],
+        dst_folder_id="dst_dir",
+        dst_folder_name="Dst",
+        mode="copy",
+    )
+    task2 = TransferFileTask(
+        src_id="src_f2",
+        name="raw.nef",
+        mime_type="image/x-nikon-nef",
+        size=1024,
+        src_parent_id="root",
+        dst_parent_id="dst_dir",
+        relative_path="raw.nef",
+    )
+    status2, err2 = mgr2._transfer_one(job2, task2, {"dst_dir": {}}, threading.Lock(), lambda b, c: None)
+    assert status2 == "ok" and err2 == ""
+    assert task2.method == "stream_bridge"
+    assert task2.copied_id == "dst_stream_1"
+
 
 
 

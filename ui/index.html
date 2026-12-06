@@ -21,7 +21,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>DriveFlow</h1>
-            <span class="version-badge" id="versionBadge">v2.7.5</span>
+            <span class="version-badge" id="versionBadge">v2.7.6</span>
           </div>
         </div>
       </div>
@@ -31,10 +31,19 @@
           <span class="clip-dot" id="clipDot"></span>
           <span>Bắt Clipboard</span>
         </button>
-        <button class="pill-btn status-pill" id="authStatusBtn" title="Kết nối / Quản lý Google Drive">
-          <span class="status-dot" id="authDot"></span>
-          <span id="authStatusText">Chế độ Link công khai</span>
-        </button>
+        <div class="auth-menu-wrap" id="authMenuWrap">
+          <button class="pill-btn status-pill" id="authStatusBtn" title="Kết nối / Chuyển tài khoản Google Drive">
+            <span class="status-dot" id="authDot"></span>
+            <span id="authStatusText">Chế độ Link công khai</span>
+            <span class="auth-caret">▾</span>
+          </button>
+          <div class="auth-dropdown hidden" id="authDropdown">
+            <div class="auth-dd-header">Tài khoản Google Drive đã lưu</div>
+            <div class="auth-dd-list" id="authAccountList"></div>
+            <div class="exp-menu-sep"></div>
+            <button class="auth-dd-add" id="authAddAccountBtn">+ Thêm tài khoản Google Drive</button>
+          </div>
+        </div>
         <button class="pill-btn" id="settingsBtn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="icon-sm">
             <line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" />
@@ -142,10 +151,17 @@
     <div id="tabExplorer" class="tab-panel hidden">
       <section class="card explorer-card" id="explorerCard">
         <div class="explorer-topbar">
-          <div class="explorer-cloud-title">☁ GOOGLE DRIVE (ĐÁM MÂY)</div>
+          <div class="explorer-cloud-left">
+            <div class="explorer-cloud-title">☁ GOOGLE DRIVE (ĐÁM MÂY)</div>
+            <div class="exp-layout-toggle" id="expLayoutToggle">
+              <button class="exp-layout-btn active" data-layout="single" title="Hiển thị 1 tài khoản (Cây thư mục + Lưới ảnh)">1 Tài khoản</button>
+              <button class="exp-layout-btn" data-layout="dual" title="Hiển thị 2 tài khoản song song 2 bên & Chuyển dữ liệu nhanh">⇄ 2 Khung song song</button>
+            </div>
+          </div>
           <div class="explorer-quota" id="expQuotaText">Đang tải thông tin...</div>
         </div>
 
+        <div id="expSingleView" class="exp-single-view">
         <div class="explorer-nav">
           <button class="btn-mini" id="expHomeBtn" title="Về My Drive">My Drive</button>
           <button class="btn-mini" id="expUpBtn" title="Lên 1 cấp">↑ Lên</button>
@@ -217,6 +233,58 @@
             <div class="exp-op-banner hidden" id="expOpBanner">Đang xử lý...</div>
           </div>
         </div>
+        </div>
+
+        <!-- Dual-Pane Parallel Accounts View -->
+        <div id="expDualView" class="exp-dual-view hidden">
+          <div class="dual-pane" id="dualPaneLeft" data-pane="left">
+            <div class="dual-pane-top">
+              <select class="select-input dual-acct-select" id="dualLeftAccountSelect"></select>
+              <span class="dual-quota" id="dualLeftQuota">—</span>
+            </div>
+            <div class="dual-pane-nav">
+              <button class="btn-mini" id="dualLeftHomeBtn" title="My Drive">My Drive</button>
+              <button class="btn-mini" id="dualLeftUpBtn" title="Lên 1 cấp">↑</button>
+              <div class="breadcrumbs" id="dualLeftCrumbs"></div>
+              <input type="text" id="dualLeftSearch" class="text-input dual-search" placeholder="Lọc nhanh..." />
+              <button class="btn-mini" id="dualLeftMkdirBtn" title="Tạo thư mục">+📁</button>
+              <button class="btn-mini" id="dualLeftRefreshBtn" title="Làm mới">↻</button>
+            </div>
+            <div class="explorer-content view-list dual-list" id="dualLeftList"></div>
+          </div>
+
+          <div class="exp-dual-bridge">
+            <div class="bridge-title">Chuyển nhanh Drive</div>
+            <button class="btn-primary btn-sm bridge-btn" id="dualCopyL2RBtn" title="Sao chép mục đã chọn bên Trái sang bên Phải (không xoá bên Trái)">→ Chép sang phải</button>
+            <button class="btn-warn btn-sm bridge-btn" id="dualMoveL2RBtn" title="Chuyển hẳn bên Trái sang bên Phải (chép xong đưa bản cũ vào Thùng rác)">⇉ Chuyển sang phải</button>
+            <div class="bridge-sep"></div>
+            <button class="btn-primary btn-sm bridge-btn" id="dualCopyR2LBtn" title="Sao chép mục đã chọn bên Phải sang bên Trái">← Chép sang trái</button>
+            <button class="btn-warn btn-sm bridge-btn" id="dualMoveR2LBtn" title="Chuyển hẳn bên Phải sang bên Trái">⇇ Chuyển sang trái</button>
+            <div class="bridge-sep"></div>
+            <select class="select-input bridge-conflict" id="dualConflictSelect" title="Xử lý khi trùng tên bên đích">
+              <option value="skip">Trùng tên: Bỏ qua</option>
+              <option value="rename">Trùng tên: Giữ cả hai</option>
+              <option value="overwrite">Trùng tên: Ghi đè</option>
+            </select>
+            <button class="btn-secondary btn-sm bridge-btn" id="dualSwapBtn" title="Đổi chỗ 2 tài khoản Trái ↔ Phải">⇄ Đổi 2 bên</button>
+          </div>
+
+          <div class="dual-pane" id="dualPaneRight" data-pane="right">
+            <div class="dual-pane-top">
+              <select class="select-input dual-acct-select" id="dualRightAccountSelect"></select>
+              <span class="dual-quota" id="dualRightQuota">—</span>
+            </div>
+            <div class="dual-pane-nav">
+              <button class="btn-mini" id="dualRightHomeBtn" title="My Drive">My Drive</button>
+              <button class="btn-mini" id="dualRightUpBtn" title="Lên 1 cấp">↑</button>
+              <div class="breadcrumbs" id="dualRightCrumbs"></div>
+              <input type="text" id="dualRightSearch" class="text-input dual-search" placeholder="Lọc nhanh..." />
+              <button class="btn-mini" id="dualRightMkdirBtn" title="Tạo thư mục">+📁</button>
+              <button class="btn-mini" id="dualRightRefreshBtn" title="Làm mới">↻</button>
+            </div>
+            <div class="explorer-content view-list dual-list" id="dualRightList"></div>
+          </div>
+        </div>
       </section>
 
       <div class="panel-resizer" id="uploadPanelResizer" title="Kéo lên / xuống để chỉnh kích thước Danh sách tải lên">
@@ -233,6 +301,13 @@
             <button class="btn-secondary btn-sm" id="toggleExpandUploadBtn" title="Mở rộng toàn khung Danh sách tải lên">⤢ Mở rộng</button>
             <button class="btn-secondary btn-sm" id="clearUploadDoneBtn">Xoá mục đã xong</button>
           </div>
+        </div>
+        <div id="transferQueueWrap" class="transfer-queue-wrap hidden">
+          <div class="transfer-queue-head">
+            <span>⇄ Chuyển dữ liệu giữa 2 Drive</span>
+            <button class="btn-mini" id="clearTransferDoneBtn">Xoá đã xong</button>
+          </div>
+          <div class="job-list" id="transferJobList"></div>
         </div>
         <div class="job-list" id="uploadJobList">
           <div class="empty-state" id="uploadEmptyState">
@@ -314,7 +389,7 @@
 
     <!-- Footer -->
     <footer class="footer" id="footerText">
-      DriveFlow v2.7.5 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
+      DriveFlow v2.7.6 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
     </footer>
   </div>
 
@@ -524,15 +599,36 @@
     </div>
   </div>
 
-  <!-- Thumbnail Lightbox Modal -->
+  <!-- Studio Lightbox Image Viewer Modal -->
   <div class="modal-backdrop hidden" id="lightboxModal">
-    <div class="modal modal-lg">
-      <div class="modal-header">
-        <h3 id="lightboxTitle">Xem trước ảnh</h3>
-        <button class="icon-close" id="closeLightboxBtn">×</button>
+    <div class="modal modal-studio">
+      <div class="modal-header studio-lb-header">
+        <div class="studio-lb-title-wrap">
+          <h3 id="lightboxTitle">Xem trước ảnh</h3>
+          <span class="studio-lb-meta" id="lightboxMeta"></span>
+        </div>
+        <div class="studio-lb-tools">
+          <button class="btn-mini" id="lbZoomOutBtn" title="Thu nhỏ (-)">−</button>
+          <span class="studio-lb-zoom" id="lightboxZoomText">100%</span>
+          <button class="btn-mini" id="lbZoomInBtn" title="Phóng to (+)">+</button>
+          <button class="btn-mini" id="lbZoomResetBtn" title="Vừa khung (0)">1:1</button>
+          <span class="studio-lb-sep"></span>
+          <button class="btn-mini" id="lbDownloadBtn" title="Tải ảnh này về máy">↓ Tải về</button>
+          <button class="btn-mini" id="lbShareBtn" title="Lấy link share">🔗 Share</button>
+          <button class="btn-mini" id="lbRenameBtn" title="Đổi tên (F2)">✎ Đổi tên</button>
+          <button class="btn-mini btn-mini-danger" id="lbTrashBtn" title="Xoá vào thùng rác (Del)">🗑 Xoá</button>
+          <button class="icon-close" id="closeLightboxBtn" title="Đóng (Esc / Space)">×</button>
+        </div>
       </div>
-      <div class="modal-body" style="align-items:center;">
-        <img id="lightboxImg" class="lightbox-img" referrerpolicy="no-referrer" alt="Thumbnail" />
+      <div class="modal-body studio-lb-stage">
+        <button class="studio-nav-btn prev" id="lbPrevBtn" title="Ảnh trước (←)">‹</button>
+        <div class="studio-lb-viewport" id="lightboxViewport">
+          <img id="lightboxImg" class="lightbox-img" referrerpolicy="no-referrer" alt="Thumbnail" draggable="false" />
+        </div>
+        <button class="studio-nav-btn next" id="lbNextBtn" title="Ảnh kế tiếp (→)">›</button>
+      </div>
+      <div class="studio-lb-footer">
+        ← / → Chuyển ảnh · Cuộn chuột hoặc +/- để Zoom · Kéo chuột soi chi tiết · Del Xoá · Esc / Space Đóng
       </div>
     </div>
   </div>

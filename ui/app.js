@@ -204,6 +204,8 @@ window.onBackendEvent = function (type, payload) {
     handleCleanerEvent(payload);
   } else if (type === "upload_conflict_prompt") {
     openUploadConflictModal(payload);
+  } else if (type === "explorer_item_added") {
+    handleExplorerItemAdded(payload);
   }
 };
 
@@ -1471,6 +1473,134 @@ function syncExplorerSelectionClasses() {
     el.classList.toggle("cut", Boolean(cutSet && cutSet.has(id)));
   });
   updateExplorerQuotaText();
+}
+
+let expThumbSyncTimer = null;
+
+function patchExplorerThumbnailsFromServer(freshItems) {
+  if (!Array.isArray(freshItems) || !freshItems.length) return;
+  const freshById = new Map(freshItems.map((x) => [x.id, x]));
+  let updatedAny = false;
+  expItemsCache = expItemsCache.map((it) => {
+    const f = freshById.get(it.id);
+    if (!f) return it;
+    if (!it.thumbnailLink && f.thumbnailLink) {
+      updatedAny = true;
+      return { ...it, thumbnailLink: f.thumbnailLink, hasThumbnail: f.hasThumbnail };
+    }
+    return it;
+  });
+  if (!updatedAny) return;
+  expSortedCache = getSortedItems();
+  document.querySelectorAll("#explorerList .exp-item").forEach((el) => {
+    const f = freshById.get(el.dataset.id);
+    if (!f || !f.thumbnailLink || f.is_folder) return;
+    const box = el.querySelector(".exp-thumb-box");
+    if (box && !box.querySelector("img")) {
+      box.innerHTML = renderThumbHtml(f, false);
+    } else if (!box && (expViewMode === "details" || expViewMode === "list")) {
+      // List / details rows have small inline img/span; skip flicker unless missing img
+      if (!el.querySelector("img")) {
+        const tmp = document.createElement("div");
+        tmp.innerHTML = renderExplorerItemHtml(f).trim();
+        if (tmp.firstElementChild) el.replaceWith(tmp.firstElementChild);
+      }
+    }
+  });
+}
+
+function scheduleExplorerThumbnailSync(folderId) {
+  clearTimeout(expThumbSyncTimer);
+  expThumbSyncTimer = setTimeout(async () => {
+    const cur = expStack[expStack.length - 1];
+    if (!cur || cur.id !== folderId || expSearchMode || isExpTrashView) return;
+    if ($("tabExplorer")?.classList.contains("hidden")) return;
+    const res = await window.pywebview.api.explorer_list(folderId, "");
+    if (!res || !res.ok || !res.data || cur.id !== (expStack[expStack.length - 1]?.id)) return;
+    patchExplorerThumbnailsFromServer(res.data.items || []);
+  }, 3200);
+}
+
+function handleExplorerItemAdded(payload) {
+  if (!payload || !payload.item || !payload.item.id) return;
+  const parentId = payload.parent_id || "root";
+  const item = payload.item;
+
+  // 1) Update left folder tree if a subfolder was added
+  if (item.is_folder) {
+    if (!expPinnedNewFolders.has(parentId)) expPinnedNewFolders.set(parentId, new Map());
+    expPinnedNewFolders.get(parentId).set(item.id, { item, ts: Date.now() });
+    if (Array.isArray(treeChildrenMap[parentId]) && !treeChildrenMap[parentId].some((x) => x.id === item.id)) {
+      treeChildrenMap[parentId] = sortTreeChildren([...treeChildrenMap[parentId], { id: item.id, name: item.name }]);
+      renderTree();
+    }
+  }
+
+  // 2) If Explorer is currently viewing parentId (not search/trash), insert/update DOM in-place cleanly (0ms, zero scroll jump/flicker)
+  const cur = expStack[expStack.length - 1];
+  if (!cur || cur.id !== parentId || expSearchMode || isExpTrashView) return;
+
+  const listEl = $("explorerList");
+  if (!listEl) return;
+
+  const existingIdx = expItemsCache.findIndex((x) => x.id === item.id);
+  const wasNearBottom = listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 180;
+
+  if (existingIdx >= 0) {
+    expItemsCache[existingIdx] = { ...expItemsCache[existingIdx], ...item };
+    expSortedCache = getSortedItems();
+    const domEl = listEl.querySelector(`.exp-item[data-id="${item.id}"]`);
+    if (domEl) {
+      const tmp = document.createElement("div");
+      tmp.innerHTML = renderExplorerItemHtml(expItemsCache[existingIdx]).trim();
+      if (tmp.firstElementChild) domEl.replaceWith(tmp.firstElementChild);
+    }
+    updateExplorerQuotaText();
+  } else {
+    expItemsCache.push(item);
+    expSortedCache = getSortedItems();
+    const newIdx = expSortedCache.findIndex((x) => x.id === item.id);
+    const hadEmpty = Boolean(listEl.querySelector(".empty-state"));
+    if (hadEmpty) {
+      listEl.innerHTML =
+        expViewMode === "details"
+          ? `<div class="details-header"><span>Tên</span><span>Ngày sửa</span><span>Loại</span><span style="text-align:right;">Kích thước</span></div>`
+          : "";
+      expRenderedCount = 0;
+    }
+
+    const allPreviouslyRendered = expRenderedCount >= expSortedCache.length - 1;
+    const shouldInsertIntoDom =
+      newIdx >= 0 && (newIdx < expRenderedCount || allPreviouslyRendered || expRenderedCount < EXP_BATCH_SIZE || wasNearBottom);
+    if (shouldInsertIntoDom) {
+      if (newIdx > expRenderedCount) {
+        const gapSlice = expSortedCache.slice(expRenderedCount, newIdx);
+        expRenderedCount += gapSlice.length;
+        listEl.insertAdjacentHTML("beforeend", gapSlice.map(renderExplorerItemHtml).join(""));
+      }
+      if (!listEl.querySelector(`.exp-item[data-id="${item.id}"]`)) {
+        const domItems = listEl.querySelectorAll(".exp-item");
+        const tmp = document.createElement("div");
+        tmp.innerHTML = renderExplorerItemHtml(item).trim();
+        const newEl = tmp.firstElementChild;
+        if (newEl) {
+          const refNode = domItems[newIdx] || null;
+          if (refNode) {
+            listEl.insertBefore(newEl, refNode);
+          } else {
+            listEl.appendChild(newEl);
+          }
+        }
+      }
+      expRenderedCount = listEl.querySelectorAll(".exp-item").length;
+    }
+    updateExplorerQuotaText();
+  }
+
+  // If newly uploaded image didn't have Drive thumbnail generated at exact PUT 200ms, gently sync missing thumbnails after Drive finishes generating them
+  if (!item.is_folder && !item.thumbnailLink && /\.(jpe?g|png|webp|gif|bmp|heic|nef|cr2|cr3|arw|dng|raw|raf|orf|rw2|mp4|mov)$/i.test(item.name || "")) {
+    scheduleExplorerThumbnailSync(parentId);
+  }
 }
 
 function renderExplorerItems() {

@@ -1006,12 +1006,30 @@ class UploadManager:
                 svc.files()
                 .create(
                     body={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
-                    fields="id",
+                    fields="id,name,mimeType,modifiedTime,webViewLink",
                     supportsAllDrives=True,
                 )
                 .execute()
             )
             fid = created["id"]
+            self.on_event(
+                "explorer_item_added",
+                {
+                    "parent_id": parent_id,
+                    "item": {
+                        "id": fid,
+                        "name": created.get("name") or name,
+                        "mimeType": created.get("mimeType") or FOLDER_MIME,
+                        "is_folder": True,
+                        "size": 0,
+                        "modifiedTime": (created.get("modifiedTime") or time.strftime("%Y-%m-%d %H:%M"))[:16].replace("T", " "),
+                        "webViewLink": created.get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}",
+                        "shared": False,
+                        "thumbnailLink": "",
+                        "hasThumbnail": False,
+                    },
+                },
+            )
         cache[key] = fid
         return fid
 
@@ -1408,6 +1426,43 @@ class UploadManager:
                 notify_desktop("DriveFlow — Tải lên xong", msg)
         self._emit_jobs()
 
+    def _emit_uploaded_item(
+        self,
+        task: UploadFileTask,
+        resp: Any,
+        mime_type: str,
+        overwrite_id: Optional[str] = None,
+    ) -> None:
+        """Emit complete Drive item payload to Explorer right as each uploaded file completes."""
+        meta: dict[str, Any] = {}
+        try:
+            parsed = resp.json() if resp is not None else None
+            if isinstance(parsed, dict):
+                meta = parsed
+        except Exception:
+            meta = {}
+        file_id = meta.get("id") or overwrite_id or ""
+        if not file_id:
+            return
+        self.on_event(
+            "explorer_item_added",
+            {
+                "parent_id": task.drive_parent_id,
+                "item": {
+                    "id": file_id,
+                    "name": meta.get("name") or task.name,
+                    "mimeType": meta.get("mimeType") or mime_type,
+                    "is_folder": False,
+                    "size": int(meta.get("size") or task.size or 0),
+                    "modifiedTime": (meta.get("modifiedTime") or time.strftime("%Y-%m-%d %H:%M"))[:16].replace("T", " "),
+                    "webViewLink": meta.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view",
+                    "shared": False,
+                    "thumbnailLink": meta.get("thumbnailLink") or "",
+                    "hasThumbnail": bool(meta.get("hasThumbnail", False)),
+                },
+            },
+        )
+
     def _upload_one(
         self,
         job: UploadJob,
@@ -1506,6 +1561,7 @@ class UploadManager:
                         init_url = (
                             f"https://www.googleapis.com/upload/drive/v3/files/{overwrite_id}"
                             "?uploadType=resumable&supportsAllDrives=true"
+                            "&fields=id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail"
                         )
                         init_resp = sess.patch(
                             init_url,
@@ -1517,6 +1573,7 @@ class UploadManager:
                         init_url = (
                             "https://www.googleapis.com/upload/drive/v3/files"
                             "?uploadType=resumable&supportsAllDrives=true"
+                            "&fields=id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail"
                         )
                         init_resp = sess.post(
                             init_url,
@@ -1548,6 +1605,7 @@ class UploadManager:
                     task.completed = True
                     task.status = "done"
                     task.overwritten = bool(overwrite_id)
+                    self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id)
                     return "ok", ""
 
                 with open(task.local_path, "rb") as f:
@@ -1607,6 +1665,7 @@ class UploadManager:
                             task.status = "done"
                             task.overwritten = bool(overwrite_id)
                             consecutive_errors = 0
+                            self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id)
                             return "ok", ""
 
                         if put_resp.status_code == 308:

@@ -1819,3 +1819,50 @@ def test_save_user_settings_updates_upload_workers_and_mkdir_shape(tmp_path):
     assert calls["cleaner_add"] == ("new_fid_123", "parent_1")
 
 
+def test_upload_emits_explorer_item_added_on_completion(tmp_path):
+    from core.drive_auth import DriveAuthManager
+    from core.uploader import UploadFileTask, UploadManager
+
+    events = []
+    mgr = UploadManager(
+        auth=DriveAuthManager(),
+        on_event=lambda ev_type, payload: events.append((ev_type, payload)),
+        history_path=tmp_path / "emit_up.json",
+    )
+
+    f = tmp_path / "DIP_4000.NEF"
+    f.write_bytes(b"RAWBYTES")
+    task = UploadFileTask(
+        local_path=f,
+        name="DIP_4000.NEF",
+        size=8,
+        drive_parent_id="folder_target_1",
+        relative_path="DIP_4000.NEF",
+    )
+
+    class DummyResp:
+        def json(self):
+            return {
+                "id": "drv_file_999",
+                "name": "DIP_4000.NEF",
+                "mimeType": "image/x-nikon-nef",
+                "size": "8",
+                "modifiedTime": "2026-12-06T03:45:00.000Z",
+                "webViewLink": "https://drive.google.com/file/d/drv_file_999/view",
+                "thumbnailLink": "https://lh3.googleusercontent.com/thumb=s220",
+                "hasThumbnail": True,
+            }
+
+    mgr._emit_uploaded_item(task, DummyResp(), "application/octet-stream")
+    added = [p for et, p in events if et == "explorer_item_added"]
+    assert len(added) == 1
+    assert added[0]["parent_id"] == "folder_target_1"
+    it = added[0]["item"]
+    assert it["id"] == "drv_file_999"
+    assert it["name"] == "DIP_4000.NEF"
+    assert it["is_folder"] is False
+    assert it["size"] == 8
+    assert it["thumbnailLink"] == "https://lh3.googleusercontent.com/thumb=s220"
+
+
+

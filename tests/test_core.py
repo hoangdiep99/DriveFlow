@@ -2369,6 +2369,34 @@ def test_drive_explorer_shared_detection():
     assert by_id["d_priv"]["shared"] is False
 
 
+def test_updater_cleanup_old_installers(tmp_path: Path):
+    from core.updater import cleanup_old_installers
+
+    upd_dir = tmp_path / "DriveFlow-Update"
+    upd_dir.mkdir()
+    old1 = upd_dir / "DriveFlow-Setup-2.6.0.exe"
+    old2 = upd_dir / "DriveFlow-Setup-2.7.7.exe"
+    old_part = upd_dir / "DriveFlow-Setup-2.7.8.exe.part"
+    keep_new = upd_dir / "DriveFlow-Setup-2.7.9.exe"
+    unrelated = upd_dir / "notes.txt"
+    for p in (old1, old2, old_part, keep_new, unrelated):
+        p.write_bytes(b"data")
+
+    # During download of new version: deletes older installers & .part, keeps current & unrelated files
+    removed = cleanup_old_installers(keep_path=keep_new, update_dir=upd_dir)
+    assert removed == 3
+    assert keep_new.exists()
+    assert unrelated.exists()
+    assert not old1.exists() and not old2.exists() and not old_part.exists()
+
+    # After update finishes on next startup (keep_path=None): removes finished installer too
+    removed2 = cleanup_old_installers(keep_path=None, update_dir=upd_dir)
+    assert removed2 == 1
+    assert not keep_new.exists()
+    assert unrelated.exists()
+
+
+
 
 
 

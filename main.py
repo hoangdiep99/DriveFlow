@@ -30,6 +30,7 @@ from core.notifier import notify_desktop, trigger_power_action
 from core.transfer import CrossAccountTransferManager
 from core.updater import (
     check_for_updates,
+    cleanup_old_installers,
     download_installer,
     launch_windows_installer,
     record_download_hit,
@@ -1347,6 +1348,11 @@ def main() -> None:
 
         def _bg_update_loop() -> None:
             time.sleep(2.5)
+            if not bridge._updating and not bridge._force_quit:
+                try:
+                    cleanup_old_installers()
+                except Exception:
+                    pass
             cycle = 0
             while not bridge._force_quit:
                 try:

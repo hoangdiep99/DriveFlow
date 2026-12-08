@@ -638,6 +638,47 @@ def _download_installer_singlestream(
     return downloaded, total or downloaded
 
 
+def get_update_dir() -> Path:
+    return Path(tempfile.gettempdir()) / "DriveFlow-Update"
+
+
+def cleanup_old_installers(
+    keep_path: Optional[Path] = None,
+    update_dir: Optional[Path] = None,
+) -> int:
+    """Remove leftover DriveFlow installer files (.exe/.dmg/.part/.tmp) except optional keep_path."""
+    target_dir = update_dir or get_update_dir()
+    if not target_dir.exists() or not target_dir.is_dir():
+        return 0
+    keep_resolved: Optional[Path] = None
+    if keep_path is not None:
+        try:
+            keep_resolved = keep_path.resolve()
+        except Exception:
+            keep_resolved = keep_path
+
+    removed = 0
+    for entry in target_dir.iterdir():
+        if not entry.is_file():
+            continue
+        low = entry.name.lower()
+        if not (low.endswith((".exe", ".dmg", ".part", ".tmp")) or low.startswith("driveflow-setup")):
+            continue
+        if keep_resolved is not None:
+            try:
+                if entry.resolve() == keep_resolved:
+                    continue
+            except Exception:
+                if entry == keep_path:
+                    continue
+        try:
+            entry.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def download_installer(
     url: str,
     version: str = "",
@@ -650,11 +691,12 @@ def download_installer(
     low_speed_grace: float = 10.0,
 ) -> Path:
     """Download the Windows Inno Setup installer, ranking fastest mirror and auto-switching on stall."""
-    update_dir = Path(tempfile.gettempdir()) / "DriveFlow-Update"
+    update_dir = get_update_dir()
     update_dir.mkdir(parents=True, exist_ok=True)
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "", version or "latest") or "latest"
     dest = update_dir / f"DriveFlow-Setup-{safe_ver}.exe"
     part = dest.with_suffix(".exe.part")
+    cleanup_old_installers(keep_path=dest, update_dir=update_dir)
 
     candidate_urls = [u for u in (url, fallback_url) if u]
     if on_status and len(candidate_urls) > 1:
@@ -689,6 +731,7 @@ def download_installer(
                             low_speed_grace=low_speed_grace,
                         ):
                             os.replace(part, dest)
+                            cleanup_old_installers(keep_path=dest, update_dir=update_dir)
                             if on_progress:
                                 on_progress(head_len, head_len)
                             return dest
@@ -704,6 +747,7 @@ def download_installer(
                         low_speed_grace=low_speed_grace,
                     )
                     os.replace(part, dest)
+                    cleanup_old_installers(keep_path=dest, update_dir=update_dir)
                     if on_progress:
                         on_progress(downloaded, final_total)
                     return dest

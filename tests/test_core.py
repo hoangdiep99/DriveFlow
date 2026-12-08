@@ -2327,6 +2327,49 @@ def test_uploader_and_downloader_route_account_email(tmp_path: Path):
     assert gate[0] is True
 
 
+def test_drive_explorer_shared_detection():
+    from core.config import FOLDER_MIME
+    from core.uploader import DriveExplorer
+
+    assert DriveExplorer._is_item_shared({"shared": True}) is True
+    assert DriveExplorer._is_item_shared({"shared": False, "permissionIds": ["anyoneWithLink"]}) is True
+    assert DriveExplorer._is_item_shared({"shared": False, "permissionIds": ["owner1", "guest2"]}) is True
+    assert DriveExplorer._is_item_shared({"shared": False, "permissionIds": ["owner1"]}) is False
+
+    class Exec:
+        def __init__(self, data):
+            self._data = data
+
+        def execute(self):
+            return self._data
+
+    class FakeFiles:
+        def list(self, **kwargs):
+            return Exec({
+                "files": [
+                    {"id": "d_pub", "name": "2026", "mimeType": FOLDER_MIME, "shared": False, "permissionIds": ["owner1", "anyoneWithLink"]},
+                    {"id": "d_priv", "name": "Google AI Studio", "mimeType": FOLDER_MIME, "shared": False, "permissionIds": ["owner1"]},
+                ]
+            })
+
+    class FakeSvc:
+        def files(self):
+            return FakeFiles()
+
+    exp = DriveExplorer.__new__(DriveExplorer)
+    exp._require_service = lambda email="": FakeSvc()
+    subs = exp.list_subfolders("root")
+    assert subs == [
+        {"id": "d_pub", "name": "2026", "shared": True},
+        {"id": "d_priv", "name": "Google AI Studio", "shared": False},
+    ]
+    res = exp.list_folder("root")
+    by_id = {x["id"]: x for x in res["items"]}
+    assert by_id["d_pub"]["shared"] is True
+    assert by_id["d_priv"]["shared"] is False
+
+
+
 
 
 

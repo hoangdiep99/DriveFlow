@@ -97,25 +97,32 @@ class DriveExplorer:
             pass
         return drives
 
-    def list_subfolders(self, folder_id: str = "root", account_email: str = "") -> list[dict[str, str]]:
+    @staticmethod
+    def _is_item_shared(meta: dict[str, Any]) -> bool:
+        if bool(meta.get("shared", False)):
+            return True
+        perm_ids = meta.get("permissionIds") or []
+        return ("anyoneWithLink" in perm_ids) or (len(perm_ids) > 1)
+
+    def list_subfolders(self, folder_id: str = "root", account_email: str = "") -> list[dict[str, Any]]:
         svc = self._require_service(account_email)
         if folder_id == VIRTUAL_TRASH:
             return []
         if folder_id == VIRTUAL_DRIVES:
-            return [{"id": d["id"], "name": d["name"]} for d in self.list_shared_drives(account_email)]
+            return [{"id": d["id"], "name": d["name"], "shared": False} for d in self.list_shared_drives(account_email)]
         if folder_id == VIRTUAL_SHARED:
             q = f"sharedWithMe = true and mimeType = '{FOLDER_MIME}' and trashed = false"
         else:
             q = f"'{folder_id}' in parents and mimeType = '{FOLDER_MIME}' and trashed = false"
 
-        folders: list[dict[str, str]] = []
+        folders: list[dict[str, Any]] = []
         page_token: Optional[str] = None
         while True:
             resp = (
                 svc.files()
                 .list(
                     q=q,
-                    fields="nextPageToken, files(id,name)",
+                    fields="nextPageToken, files(id,name,shared,permissionIds)",
                     orderBy="name_natural",
                     pageSize=500,
                     pageToken=page_token,
@@ -125,7 +132,13 @@ class DriveExplorer:
                 .execute()
             )
             for f in resp.get("files", []):
-                folders.append({"id": f["id"], "name": f.get("name", f["id"])})
+                folders.append(
+                    {
+                        "id": f["id"],
+                        "name": f.get("name", f["id"]),
+                        "shared": self._is_item_shared(f),
+                    }
+                )
             page_token = resp.get("nextPageToken")
             if not page_token:
                 break
@@ -182,7 +195,7 @@ class DriveExplorer:
                 svc.files()
                 .list(
                     q=q,
-                    fields="nextPageToken, files(id,name,mimeType,size,modifiedTime,webViewLink,shared,thumbnailLink,hasThumbnail)",
+                    fields="nextPageToken, files(id,name,mimeType,size,modifiedTime,webViewLink,shared,permissionIds,thumbnailLink,hasThumbnail)",
                     orderBy="folder,name_natural",
                     pageSize=500,
                     pageToken=page_token,
@@ -202,7 +215,7 @@ class DriveExplorer:
                         "size": int(f.get("size") or 0),
                         "modifiedTime": (f.get("modifiedTime") or "")[:16].replace("T", " "),
                         "webViewLink": f.get("webViewLink") or "",
-                        "shared": bool(f.get("shared", False)),
+                        "shared": self._is_item_shared(f),
                         "thumbnailLink": f.get("thumbnailLink") or "",
                         "hasThumbnail": bool(f.get("hasThumbnail", False)),
                     }

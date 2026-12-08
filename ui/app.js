@@ -1326,6 +1326,8 @@ document.querySelectorAll(".mode-tab").forEach((tab) => {
 });
 
 const FOLDER_SVG = `<svg viewBox="0 0 64 52" width="52" height="44"><path d="M4 10C4 6.7 6.7 4 10 4H24L29 10H54C57.3 10 60 12.7 60 16V44C60 47.3 57.3 50 54 50H10C6.7 50 4 47.3 4 44V10Z" fill="#f59e0b"/><path d="M4 16H60V44C60 47.3 57.3 50 54 50H10C6.7 50 4 47.3 4 44V16Z" fill="#fbbf24"/></svg>`;
+const SHARED_FOLDER_SVG = `<svg viewBox="0 0 64 52" width="52" height="44"><path d="M4 10C4 6.7 6.7 4 10 4H24L29 10H54C57.3 10 60 12.7 60 16V44C60 47.3 57.3 50 54 50H10C6.7 50 4 47.3 4 44V10Z" fill="#f59e0b"/><path d="M4 16H60V44C60 47.3 57.3 50 54 50H10C6.7 50 4 47.3 4 44V16Z" fill="#fbbf24"/><circle cx="32" cy="27" r="4.5" fill="#78350f"/><path d="M22.5 41.5C22.5 36.6 26.8 33.5 32 33.5C37.2 33.5 41.5 36.6 41.5 41.5V43H22.5V41.5Z" fill="#78350f"/></svg>`;
+const MINI_SHARED_FOLDER_SVG = `<svg viewBox="0 0 24 20" width="18" height="15" style="vertical-align:-2px;flex-shrink:0;"><path d="M2 4C2 2.9 2.9 2 4 2H9L11 4.5H20C21.1 4.5 22 5.4 22 6.5V16.5C22 17.6 21.1 18.5 20 18.5H4C2.9 18.5 2 17.6 2 16.5V4Z" fill="#f59e0b"/><path d="M2 6.5H22V16.5C22 17.6 21.1 18.5 20 18.5H4C2.9 18.5 2 17.6 2 16.5V6.5Z" fill="#fbbf24"/><circle cx="12" cy="10.4" r="1.9" fill="#78350f"/><path d="M8.3 16C8.3 14 9.9 12.8 12 12.8C14.1 12.8 15.7 14 15.7 16H8.3Z" fill="#78350f"/></svg>`;
 const FILE_SVG = `<svg viewBox="0 0 48 56" width="42" height="48"><path d="M8 4H30L42 16V50C42 52.2 40.2 54 38 54H8C5.8 54 4 52.2 4 50V8C4 5.8 5.8 4 8 4Z" fill="#334155"/><path d="M30 4V16H42L30 4Z" fill="#64748b"/><path d="M12 28H34M12 36H34M12 44H24" stroke="#94a3b8" stroke-width="2.5" stroke-linecap="round"/></svg>`;
 
 async function initExplorerTreeAndQuota() {
@@ -1375,7 +1377,7 @@ function renderTreeNode(id, name, icon = "📁", expandable = true) {
     ? `<span class="tree-caret" onclick="event.stopPropagation(); toggleTreeFolder('${id}')">${isExpanded ? "▾" : "▸"}</span>`
     : `<span class="tree-caret"></span>`;
   const childrenHtml = isExpanded
-    ? `<div class="tree-children">${children.map((c) => renderTreeNode(c.id, c.name, "📁", true)).join("")}</div>`
+    ? `<div class="tree-children">${children.map((c) => renderTreeNode(c.id, c.name, c.shared ? MINI_SHARED_FOLDER_SVG : "📁", true)).join("")}</div>`
     : "";
   return `
     <div>
@@ -1477,13 +1479,48 @@ function getSortedItems() {
 
 function renderThumbHtml(it, isSmall = false) {
   if (it.is_folder) {
-    return isSmall ? `<span style="font-size:18px;">📁</span>` : FOLDER_SVG;
+    if (isSmall) {
+      return it.shared ? MINI_SHARED_FOLDER_SVG : `<span style="font-size:18px;">📁</span>`;
+    }
+    return it.shared ? SHARED_FOLDER_SVG : FOLDER_SVG;
   }
   if (it.thumbnailLink) {
     const cls = isSmall ? "details-thumb" : "exp-thumb-img";
     return `<img src="${escapeHtml(it.thumbnailLink)}" class="${cls}" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display='none'" />`;
   }
   return isSmall ? `<span style="font-size:16px;">📄</span>` : FILE_SVG;
+}
+
+function markItemSharedInUi(id, accountEmail = "") {
+  if (!id) return;
+  let singleChanged = false;
+  expItemsCache = expItemsCache.map((it) => {
+    if (it.id === id && !it.shared) {
+      singleChanged = true;
+      return { ...it, shared: true };
+    }
+    return it;
+  });
+  let treeChanged = false;
+  for (const pid of Object.keys(treeChildrenMap)) {
+    const list = treeChildrenMap[pid];
+    if (Array.isArray(list) && list.some((c) => c.id === id && !c.shared)) {
+      treeChildrenMap[pid] = list.map((c) => (c.id === id ? { ...c, shared: true } : c));
+      treeChanged = true;
+    }
+  }
+  if (treeChanged) renderTree();
+  if (singleChanged) renderExplorerItems();
+  if (expLayoutMode === "dual") {
+    ["left", "right"].forEach((s) => {
+      const st = dualState[s];
+      if (!st || (accountEmail && st.email !== accountEmail)) return;
+      if (st.items.some((it) => it.id === id && !it.shared)) {
+        st.items = st.items.map((it) => (it.id === id ? { ...it, shared: true } : it));
+        renderDualPane(s);
+      }
+    });
+  }
 }
 
 function updateSortViewMenus() {
@@ -1499,7 +1536,8 @@ function updateSortViewMenus() {
 function renderExplorerItemHtml(it) {
   const sel = expSelectedIds.has(it.id) ? "selected" : "";
   const cut = expClipboard.mode === "cut" && expClipboard.ids.includes(it.id) ? "cut" : "";
-  const tip = it.folder_path ? `${it.name}\n📁 ${it.folder_path}` : it.name;
+  const shareNote = it.shared ? "\n👥 Đang chia sẻ" : "";
+  const tip = (it.folder_path ? `${it.name}\n📁 ${it.folder_path}` : it.name) + shareNote;
 
   if (["xl", "lg", "md", "sm"].includes(expViewMode)) {
     return `
@@ -2945,6 +2983,7 @@ window.openExpFolder = (id, name) => {
 window.shareExpItem = async (id, name) => {
   const res = await window.pywebview.api.explorer_share(id);
   if (res && res.ok) {
+    markItemSharedInUi(id);
     appendLog({
       ts: new Date().toTimeString().slice(0, 8),
       level: "success",
@@ -4218,7 +4257,8 @@ function renderDualPane(side) {
     listEl.innerHTML = visible
       .map((it) => {
         const sel = st.selectedIds.has(it.id) ? "selected" : "";
-        const tip = it.is_folder ? it.name : `${it.name}\n${formatBytes(it.size || 0)}`;
+        const shareNote = it.shared ? "\n👥 Đang chia sẻ" : "";
+        const tip = (it.is_folder ? it.name : `${it.name}\n${formatBytes(it.size || 0)}`) + shareNote;
         return `
           <div class="exp-item exp-grid-item ${sel}" data-id="${escapeHtml(it.id)}" draggable="true" title="${escapeHtml(tip)}">
             <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
@@ -4232,9 +4272,10 @@ function renderDualPane(side) {
   listEl.innerHTML = visible
     .map((it) => {
       const sel = st.selectedIds.has(it.id) ? "selected" : "";
-      const metaRight = it.is_folder ? "Thư mục" : formatBytes(it.size || 0);
+      const metaRight = it.is_folder ? (it.shared ? "Thư mục · 👥" : "Thư mục") : formatBytes(it.size || 0);
+      const tip = it.shared ? `${it.name}\n👥 Đang chia sẻ` : it.name;
       return `
-        <div class="exp-item exp-row ${sel}" data-id="${escapeHtml(it.id)}" draggable="true" title="${escapeHtml(it.name)}">
+        <div class="exp-item exp-row ${sel}" data-id="${escapeHtml(it.id)}" draggable="true" title="${escapeHtml(tip)}">
           ${renderThumbHtml(it, true)}
           <span class="exp-name">${escapeHtml(it.name)}</span>
           <span class="exp-row-path">${escapeHtml(metaRight)}</span>
@@ -4442,6 +4483,7 @@ async function dualShareItem(side, item) {
   if (!item || !st.email) return;
   const res = await window.pywebview.api.explorer_share(item.id, st.email);
   if (res && res.ok) {
+    markItemSharedInUi(item.id, st.email);
     alert(`Đã tạo & copy link share:\n${res.link}`);
   } else {
     alert(res?.error || "Không thể lấy link share.");

@@ -5010,8 +5010,14 @@ function formatTransferJobMeta(job) {
     const verb = job.status === "paused" ? "Tạm dừng · " : "";
     const spd = formatSpeed(job.speed_bps);
     const eta = job.status !== "paused" ? formatEtaLabel(resolveJobEtaSec(job, job.transferred_bytes)) : "";
+    const modeTag =
+      job.stream_bridge_count > 0 && !job.server_copy_count
+        ? " · 🌐 Qua máy"
+        : job.server_copy_count > 0
+          ? " · ⚡ Server"
+          : "";
     return {
-      text: `${verb}${job.percent}% · ${job.completed_files}/${job.total_files} file · ${formatBytes(job.transferred_bytes)} / ${formatBytes(job.total_bytes)}${spd ? ` · ${spd}` : ""}${eta ? ` · ${eta}` : ""}`,
+      text: `${verb}${job.percent}% · ${job.completed_files}/${job.total_files} file · ${formatBytes(job.transferred_bytes)} / ${formatBytes(job.total_bytes)}${spd ? ` · ${spd}` : ""}${modeTag}${eta ? ` · ${eta}` : ""}`,
       cls: "job-meta",
     };
   }

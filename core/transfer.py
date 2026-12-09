@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import threading
 import time
 import uuid
@@ -107,6 +108,8 @@ class TransferJob:
             pct = 0.0
         if self.status == "done":
             pct = 100.0
+        server_cnt = sum(1 for t in self.tasks if t.method == "server_copy")
+        stream_cnt = sum(1 for t in self.tasks if t.method == "stream_bridge")
         return {
             "job_id": self.job_id,
             "src_email": self.src_email,
@@ -129,6 +132,8 @@ class TransferJob:
             "elapsed_sec": round(self.elapsed_sec, 1),
             "error_message": self.error_message,
             "can_retry_failed": self.failed_files > 0 or self.status == "error",
+            "server_copy_count": server_cnt,
+            "stream_bridge_count": stream_cnt,
         }
 
     def to_history_dict(self) -> dict[str, Any]:
@@ -143,7 +148,7 @@ class TransferJob:
 class CrossAccountTransferManager:
     """Transfers files & nested folders directly between two Google Drive accounts."""
 
-    WORKERS = 4
+    WORKERS = 14
 
     def __init__(
         self,
@@ -171,7 +176,7 @@ class CrossAccountTransferManager:
         sess = getattr(self._thread_local, "session", None)
         if sess is None:
             sess = requests.Session()
-            adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            adapter = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=32)
             sess.mount("https://", adapter)
             self._thread_local.session = sess
         return sess
@@ -739,64 +744,115 @@ class CrossAccountTransferManager:
             if t.dst_parent_id not in existing_by_dst:
                 existing_by_dst[t.dst_parent_id] = self._list_existing_dst_files(dst_svc, t.dst_parent_id)
 
+        same_account = (job.src_email or "").strip().lower() == (job.dst_email or "").strip().lower()
+        folder_perms_to_cleanup: list[tuple[str, str]] = []
+        folder_shared_all_ok = False
+        if not same_account and job.dst_email and job.src_folder_ids:
+            ok_cnt = 0
+            for root_fid in job.src_folder_ids:
+                try:
+                    perm = (
+                        src_svc.permissions()
+                        .create(
+                            fileId=root_fid,
+                            body={"type": "user", "role": "reader", "emailAddress": job.dst_email},
+                            sendNotificationEmail=False,
+                            supportsAllDrives=True,
+                            fields="id",
+                        )
+                        .execute()
+                    )
+                    if perm and perm.get("id"):
+                        folder_perms_to_cleanup.append((root_fid, perm["id"]))
+                    ok_cnt += 1
+                except Exception:
+                    pass
+            folder_shared_all_ok = ok_cnt == len(job.src_folder_ids)
+            if folder_perms_to_cleanup:
+                # Let Google Drive propagate inherited folder ACL before bursting 14 copy threads
+                time.sleep(0.4)
+
+        loose_file_ids = {
+            raw.get("id")
+            for raw in (job.items or [])
+            if isinstance(raw, dict) and raw.get("id") and not raw.get("is_folder")
+        }
+
         job.status = "running"
         self._emit_jobs()
 
         progress_lock = threading.Lock()
         transfer_start = time.time()
         last_emit = [transfer_start]
+        session_bytes = [0]
+        fallback_logged = [False]
 
         def report_progress(nbytes: int, force_emit: bool = False) -> None:
             with progress_lock:
                 job.transferred_bytes = max(0, job.transferred_bytes + nbytes)
+                if nbytes > 0:
+                    session_bytes[0] += nbytes
                 now = time.time()
                 elapsed = max(0.2, now - transfer_start)
-                job.speed_bps = job.transferred_bytes / elapsed
+                job.speed_bps = session_bytes[0] / elapsed
                 rem = max(0, job.total_bytes - job.transferred_bytes)
-                job.eta_sec = estimate_eta_seconds(rem, job.speed_bps, job.transferred_bytes, elapsed)
+                job.eta_sec = estimate_eta_seconds(rem, job.speed_bps, session_bytes[0], elapsed)
                 job.elapsed_sec = prev_elapsed + (now - start_time)
                 if force_emit or (now - last_emit[0] >= 0.25):
                     last_emit[0] = now
                     self._emit_jobs(force_save=False)
 
-        with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
-            futs = {
-                pool.submit(
-                    self._transfer_one,
-                    job,
-                    t,
-                    existing_by_dst,
-                    dst_lock,
-                    report_progress,
-                ): t
-                for t in pending
-            }
-            for fut in as_completed(futs):
-                task = futs[fut]
-                if self._is_stopped(job):
-                    break
+        try:
+            with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
+                futs = {
+                    pool.submit(
+                        self._transfer_one,
+                        job,
+                        t,
+                        existing_by_dst,
+                        dst_lock,
+                        report_progress,
+                        skip_per_file_perm=bool(folder_shared_all_ok and t.src_id not in loose_file_ids),
+                        fallback_logged=fallback_logged,
+                    ): t
+                    for t in pending
+                }
+                for fut in as_completed(futs):
+                    task = futs[fut]
+                    if self._is_stopped(job):
+                        break
+                    try:
+                        status, err = fut.result()
+                    except Exception as exc:
+                        status, err = "error", str(exc)
+                    with progress_lock:
+                        if status == "ok":
+                            job.completed_files += 1
+                            task.status = "done"
+                            task.error_message = ""
+                        elif status == "skipped":
+                            job.skipped_files += 1
+                            task.status = "skipped"
+                        elif status == "stopped":
+                            task.status = "cancelled" if job.cancel_event.is_set() else "paused"
+                        else:
+                            job.failed_files += 1
+                            task.status = "error"
+                            task.error_message = err or f"Lỗi chuyển '{task.name}'"
+                            if err:
+                                self._log("error", err)
+                        job.elapsed_sec = prev_elapsed + (time.time() - start_time)
+                    self._emit_jobs(force_save=False)
+        finally:
+            for root_fid, perm_id in folder_perms_to_cleanup:
                 try:
-                    status, err = fut.result()
-                except Exception as exc:
-                    status, err = "error", str(exc)
-                with progress_lock:
-                    if status == "ok":
-                        job.completed_files += 1
-                        task.status = "done"
-                        task.error_message = ""
-                    elif status == "skipped":
-                        job.skipped_files += 1
-                        task.status = "skipped"
-                    elif status == "stopped":
-                        task.status = "cancelled" if job.cancel_event.is_set() else "paused"
-                    else:
-                        job.failed_files += 1
-                        task.status = "error"
-                        task.error_message = err or f"Lỗi chuyển '{task.name}'"
-                        if err:
-                            self._log("error", err)
-                    job.elapsed_sec = prev_elapsed + (time.time() - start_time)
-                self._emit_jobs(force_save=False)
+                    src_svc.permissions().delete(
+                        fileId=root_fid,
+                        permissionId=perm_id,
+                        supportsAllDrives=True,
+                    ).execute()
+                except Exception:
+                    pass
 
         job.speed_bps = 0.0
         job.eta_sec = 0.0
@@ -876,7 +932,7 @@ class CrossAccountTransferManager:
                 return put_resp.json()
 
             def _gen():
-                for chunk in dl_resp.iter_content(chunk_size=512 * 1024):
+                for chunk in dl_resp.iter_content(chunk_size=2 * 1024 * 1024):
                     if self._is_stopped(job):
                         raise RuntimeError("__TRANSFER_STOPPED__")
                     if chunk:
@@ -902,6 +958,8 @@ class CrossAccountTransferManager:
         existing_by_dst: dict[str, dict[str, dict[str, Any]]],
         dst_lock: threading.Lock,
         report_progress: Callable[[int, bool], None],
+        skip_per_file_perm: bool = False,
+        fallback_logged: Optional[list[bool]] = None,
     ) -> tuple[str, str]:
         if self._is_stopped(job):
             return "stopped", ""
@@ -933,37 +991,69 @@ class CrossAccountTransferManager:
         copied_meta: Optional[dict[str, Any]] = None
         stream_reported = False
 
-        try:
-            if not same_account and job.dst_email:
-                try:
-                    perm = (
-                        src_svc.permissions()
-                        .create(
-                            fileId=task.src_id,
-                            body={"type": "user", "role": "reader", "emailAddress": job.dst_email},
-                            sendNotificationEmail=False,
-                            supportsAllDrives=True,
-                            fields="id",
-                        )
-                        .execute()
-                    )
-                    temp_perm_id = perm.get("id")
-                except Exception:
-                    temp_perm_id = None
-
+        def _grant_per_file_perm() -> Optional[str]:
             try:
-                copied_meta = (
-                    dst_svc.files()
-                    .copy(
+                perm = (
+                    src_svc.permissions()
+                    .create(
                         fileId=task.src_id,
-                        body={"name": target_name, "parents": [task.dst_parent_id]},
+                        body={"type": "user", "role": "reader", "emailAddress": job.dst_email},
+                        sendNotificationEmail=False,
                         supportsAllDrives=True,
-                        fields="id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail",
+                        fields="id",
                     )
                     .execute()
                 )
-                task.method = "server_copy"
-            except Exception as copy_exc:
+                return perm.get("id") if perm else None
+            except Exception:
+                return None
+
+        try:
+            if not same_account and job.dst_email and not skip_per_file_perm:
+                temp_perm_id = _grant_per_file_perm()
+
+            last_copy_exc: Optional[Exception] = None
+            for attempt in range(4):
+                if self._is_stopped(job):
+                    return "stopped", ""
+                try:
+                    copied_meta = (
+                        dst_svc.files()
+                        .copy(
+                            fileId=task.src_id,
+                            body={"name": target_name, "parents": [task.dst_parent_id]},
+                            supportsAllDrives=True,
+                            fields="id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail",
+                        )
+                        .execute()
+                    )
+                    task.method = "server_copy"
+                    last_copy_exc = None
+                    break
+                except Exception as copy_exc:
+                    last_copy_exc = copy_exc
+                    low_err = str(copy_exc).lower()
+                    if any(k in low_err for k in ("cannotcopyfile", "copyrequireswriterpermission", "cannotdownload")):
+                        break
+                    is_rate = any(k in low_err for k in ("429", "userratelimitexceeded", "ratelimitexceeded", "500", "502", "503", "504", "timed out"))
+                    is_not_found_or_acl = ("404" in low_err or "notfound" in low_err or "file not found" in low_err)
+                    if is_rate and attempt < 3:
+                        time.sleep((0.45 * (2 ** attempt)) + random.uniform(0.05, 0.35))
+                        continue
+                    if is_not_found_or_acl and attempt < 3:
+                        if not same_account and job.dst_email and temp_perm_id is None:
+                            temp_perm_id = _grant_per_file_perm()
+                        time.sleep(0.3 * (attempt + 1))
+                        continue
+                    break
+
+            if last_copy_exc is not None:
+                if fallback_logged is not None and not fallback_logged[0]:
+                    fallback_logged[0] = True
+                    self._log(
+                        "warn",
+                        f"Copy trực tiếp server không khả dụng ({last_copy_exc}), đang truyền luồng qua máy.",
+                    )
                 # Fallback to stream bridge for binary files blocked from server-side copy
                 if not str(task.mime_type or "").startswith("application/vnd.google-apps."):
                     try:
@@ -975,7 +1065,7 @@ class CrossAccountTransferManager:
                             return "stopped", ""
                         return "error", f"{task.name}: {stream_exc}"
                 else:
-                    return "error", f"{task.name}: {copy_exc}"
+                    return "error", f"{task.name}: {last_copy_exc}"
 
             if old_dst_id:
                 try:

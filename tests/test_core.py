@@ -2396,6 +2396,98 @@ def test_updater_cleanup_old_installers(tmp_path: Path):
     assert unrelated.exists()
 
 
+def test_transfer_folder_level_permission_and_concurrency(tmp_path: Path):
+    from core.transfer import CrossAccountTransferManager, TransferJob
+
+    perm_creates = []
+    perm_deletes = []
+    copies = []
+
+    class Exec:
+        def __init__(self, data):
+            self._data = data
+
+        def execute(self):
+            return self._data
+
+    class SrcFiles:
+        def list(self, **kwargs):
+            return Exec({
+                "files": [
+                    {"id": "c1", "name": "IMG_1.NEF", "mimeType": "image/x-nikon-nef", "size": "1000"},
+                    {"id": "c2", "name": "IMG_2.NEF", "mimeType": "image/x-nikon-nef", "size": "2000"},
+                    {"id": "c3", "name": "IMG_3.NEF", "mimeType": "image/x-nikon-nef", "size": "3000"},
+                ]
+            })
+
+    class SrcPerms:
+        def create(self, fileId, body, **kwargs):
+            perm_creates.append((fileId, body["emailAddress"]))
+            return Exec({"id": f"p_{fileId}"})
+
+        def delete(self, fileId, permissionId, **kwargs):
+            perm_deletes.append((fileId, permissionId))
+            return Exec({})
+
+    class SrcSvc:
+        def files(self): return SrcFiles()
+        def permissions(self): return SrcPerms()
+
+    class DstAbout:
+        def get(self, fields="storageQuota"):
+            return Exec({"storageQuota": {"limit": "0", "usage": "0"}})
+
+    class DstFiles:
+        def list(self, **kwargs):
+            return Exec({"files": []})
+
+        def create(self, body, **kwargs):
+            return Exec({"id": "dst_folder_1", "name": body["name"]})
+
+        def copy(self, fileId, body, **kwargs):
+            copies.append((fileId, body["name"], body["parents"]))
+            return Exec({"id": f"copied_{fileId}", "name": body["name"], "mimeType": "image/x-nikon-nef", "size": "1000"})
+
+    class DstSvc:
+        def about(self): return DstAbout()
+        def files(self): return DstFiles()
+
+    class StubAuth:
+        def get_service_for_account(self, email):
+            return SrcSvc() if email == "src@gmail.com" else DstSvc()
+
+    mgr = CrossAccountTransferManager(
+        auth=StubAuth(),
+        on_event=lambda *_: None,
+        history_path=tmp_path / "tr_folder_perm.json",
+    )
+    job = TransferJob(
+        job_id="tr_fast",
+        src_email="src@gmail.com",
+        dst_email="dst@gmail.com",
+        items=[{"id": "root_fld_7h", "name": "job 7h", "is_folder": True}],
+        dst_folder_id="dst_parent",
+        dst_folder_name="2026",
+        mode="copy",
+        notify_on_done=False,
+    )
+    with mgr._lock:
+        mgr._jobs["tr_fast"] = job
+        mgr._job_order = ["tr_fast"]
+
+    mgr._process_job(job)
+    assert job.status == "done"
+    assert job.completed_files == 3
+    assert mgr.WORKERS == 14
+    # Folder permission granted ONLY ONCE on root_fld_7h (zero per-file permission overhead!)
+    assert perm_creates == [("root_fld_7h", "dst@gmail.com")]
+    assert perm_deletes == [("root_fld_7h", "p_root_fld_7h")]
+    assert len(copies) == 3
+    assert job.to_dict()["server_copy_count"] == 3
+    assert job.to_dict()["stream_bridge_count"] == 0
+
+
+
 
 
 

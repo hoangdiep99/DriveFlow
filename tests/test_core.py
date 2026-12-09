@@ -2487,6 +2487,33 @@ def test_transfer_folder_level_permission_and_concurrency(tmp_path: Path):
     assert job.to_dict()["stream_bridge_count"] == 0
 
 
+def test_updater_waits_for_os_asset_before_notifying(monkeypatch):
+    import platform as plat
+    from core import updater
+
+    monkeypatch.setattr(plat, "system", lambda: "Windows")
+    # While only macOS dmg has been uploaded during parallel CI build, Windows must NOT offer webpage fallback
+    info_mac_only = updater._build_update_info(
+        "v2.7.11",
+        "2.7.10",
+        [{"name": "DriveFlow-macOS-arm64.dmg", "browser_download_url": "https://example.com/mac.dmg"}],
+    )
+    assert info_mac_only["has_update"] is False
+
+    # Once Windows setup is uploaded, auto-install update becomes active
+    info_with_win = updater._build_update_info(
+        "v2.7.11",
+        "2.7.10",
+        [
+            {"name": "DriveFlow-macOS-arm64.dmg", "browser_download_url": "https://example.com/mac.dmg"},
+            {"name": "DriveFlow-Setup.exe", "browser_download_url": "https://example.com/DriveFlow-Setup.exe"},
+        ],
+    )
+    assert info_with_win["has_update"] is True
+    assert info_with_win["can_auto_install"] is True
+
+
+
 
 
 

@@ -101,7 +101,8 @@ def _build_update_info(
     notes: str = "",
 ) -> dict[str, Any]:
     """Assemble standardized update payload choosing R2 mirror primary and GitHub fallback."""
-    has_update = bool(latest_tag) and is_newer_version(latest_tag, current_version)
+    has_os_asset = bool(pick_download_url(assets, fallback_url=""))
+    has_update = bool(latest_tag) and is_newer_version(latest_tag, current_version) and has_os_asset
     github_url = pick_download_url(assets, html_url or LANDING_PAGE_URL)
     r2_url = pick_mirror_url(assets, latest_tag)
     download_url = r2_url or github_url

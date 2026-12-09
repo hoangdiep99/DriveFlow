@@ -234,6 +234,8 @@ window.onBackendEvent = function (type, payload) {
     openUploadConflictModal(payload);
   } else if (type === "explorer_item_added") {
     handleExplorerItemAdded(payload);
+  } else if (type === "explorer_items_batch") {
+    handleExplorerItemsBatch(payload);
   }
 };
 
@@ -1486,7 +1488,7 @@ function renderThumbHtml(it, isSmall = false) {
   }
   if (it.thumbnailLink) {
     const cls = isSmall ? "details-thumb" : "exp-thumb-img";
-    return `<img src="${escapeHtml(it.thumbnailLink)}" class="${cls}" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display='none'" />`;
+    return `<img src="${escapeHtml(it.thumbnailLink)}" class="${cls}" draggable="false" referrerpolicy="no-referrer" loading="lazy" onerror="this.style.display='none'" />`;
   }
   return isSmall ? `<span style="font-size:16px;">📄</span>` : FILE_SVG;
 }
@@ -1762,6 +1764,46 @@ function handleExplorerItemAdded(payload) {
   // If newly uploaded image didn't have Drive thumbnail generated at exact PUT 200ms, gently sync missing thumbnails after Drive finishes generating them
   if (!item.is_folder && !item.thumbnailLink && /\.(jpe?g|png|webp|gif|bmp|heic|nef|cr2|cr3|arw|dng|raw|raf|orf|rw2|mp4|mov)$/i.test(item.name || "")) {
     scheduleExplorerThumbnailSync(parentId);
+  }
+}
+
+function handleExplorerItemsBatch(batch) {
+  if (!Array.isArray(batch) || !batch.length) return;
+  if (expLayoutMode === "dual") {
+    const touched = new Set();
+    batch.forEach((p) => {
+      if (!p || !p.item || !p.item.id) return;
+      const pid = p.parent_id || "root";
+      const targetEmail = p.account_email || lastAuthEmail || "";
+      ["left", "right"].forEach((side) => {
+        const st = dualState[side];
+        if (!st.email || (targetEmail && st.email !== targetEmail)) return;
+        const cur = st.stack[st.stack.length - 1];
+        if (!cur || cur.id !== pid) return;
+        const idx = st.items.findIndex((x) => x.id === p.item.id);
+        if (idx >= 0) st.items[idx] = { ...st.items[idx], ...p.item };
+        else st.items.push(p.item);
+        touched.add(side);
+      });
+    });
+    touched.forEach((side) => renderDualPane(side));
+    return;
+  }
+  const cur = expStack[expStack.length - 1];
+  if (!cur || expSearchMode || isExpTrashView) return;
+  let singleTouched = false;
+  batch.forEach((p) => {
+    if (!p || !p.item || !p.item.id) return;
+    if ((p.parent_id || "root") !== cur.id) return;
+    if (p.account_email && lastAuthEmail && p.account_email !== lastAuthEmail) return;
+    const idx = expItemsCache.findIndex((x) => x.id === p.item.id);
+    if (idx >= 0) expItemsCache[idx] = { ...expItemsCache[idx], ...p.item };
+    else expItemsCache.push(p.item);
+    singleTouched = true;
+  });
+  if (singleTouched) {
+    renderExplorerItems();
+    updateExplorerQuotaText();
   }
 }
 
@@ -4209,7 +4251,7 @@ function renderDualBreadcrumbs(side) {
   el.innerHTML = (st.stack || [])
     .map(
       (c, idx) =>
-        `<button class="crumb-btn" onclick="jumpDualCrumb('${side}', ${idx})">${escapeHtml(c.name || "My Drive")}</button>${idx < st.stack.length - 1 ? " / " : ""}`
+        `<button class="crumb-btn" data-side="${side}" data-fid="${escapeHtml(c.id || "root")}" data-fname="${escapeHtml(c.name || "My Drive")}" onclick="jumpDualCrumb('${side}', ${idx})">${escapeHtml(c.name || "My Drive")}</button>${idx < st.stack.length - 1 ? " / " : ""}`
     )
     .join("");
 }
@@ -4260,7 +4302,7 @@ function renderDualPane(side) {
         const shareNote = it.shared ? "\n👥 Đang chia sẻ" : "";
         const tip = (it.is_folder ? it.name : `${it.name}\n${formatBytes(it.size || 0)}`) + shareNote;
         return `
-          <div class="exp-item exp-grid-item ${sel}" data-id="${escapeHtml(it.id)}" draggable="true" title="${escapeHtml(tip)}">
+          <div class="exp-item exp-grid-item ${sel}" data-id="${escapeHtml(it.id)}" data-folder="${it.is_folder ? "1" : "0"}" draggable="false" title="${escapeHtml(tip)}">
             <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
             <div class="exp-item-name">${escapeHtml(it.name)}</div>
           </div>`;
@@ -4275,7 +4317,7 @@ function renderDualPane(side) {
       const metaRight = it.is_folder ? (it.shared ? "Thư mục · 👥" : "Thư mục") : formatBytes(it.size || 0);
       const tip = it.shared ? `${it.name}\n👥 Đang chia sẻ` : it.name;
       return `
-        <div class="exp-item exp-row ${sel}" data-id="${escapeHtml(it.id)}" draggable="true" title="${escapeHtml(tip)}">
+        <div class="exp-item exp-row ${sel}" data-id="${escapeHtml(it.id)}" data-folder="${it.is_folder ? "1" : "0"}" draggable="false" title="${escapeHtml(tip)}">
           ${renderThumbHtml(it, true)}
           <span class="exp-name">${escapeHtml(it.name)}</span>
           <span class="exp-row-path">${escapeHtml(metaRight)}</span>
@@ -4380,7 +4422,7 @@ function handleDualItemAdded(payload) {
   });
 }
 
-async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = null) {
+async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = null, explicitDstTarget = null) {
   const src = dualState[srcSide];
   const dst = dualState[dstSide];
   if (!src.email || !dst.email) {
@@ -4413,7 +4455,10 @@ async function startDualTransfer(srcSide, dstSide, mode = "copy", explicitIds = 
     }
   }
 
-  const dstCur = dst.stack[dst.stack.length - 1] || { id: "root", name: "My Drive" };
+  const dstCur =
+    explicitDstTarget && explicitDstTarget.id
+      ? explicitDstTarget
+      : dst.stack[dst.stack.length - 1] || { id: "root", name: "My Drive" };
   const conflictMode = $("dualConflictSelect")?.value || "skip";
   if (
     mode === "move" &&
@@ -4693,6 +4738,8 @@ function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
   }
 }
 
+let dualJustDragged = false;
+
 ["left", "right"].forEach((side) => {
   const dom = DUAL_DOM[side];
   const otherSide = side === "left" ? "right" : "left";
@@ -4755,6 +4802,10 @@ function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
 
   const listEl = $(dom.list);
   listEl?.addEventListener("click", (e) => {
+    if (dualJustDragged) {
+      dualJustDragged = false;
+      return;
+    }
     setActiveDualPane(side);
     hideContextMenu();
     const row = e.target.closest(".exp-item");
@@ -4818,38 +4869,197 @@ function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
     }
   });
 
-  listEl?.addEventListener("dragstart", (e) => {
+  listEl?.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || e.detail > 1) return;
     const row = e.target.closest(".exp-item");
-    if (!row || !e.dataTransfer) return;
+    if (!row) return;
     const st = dualState[side];
     const id = row.dataset.id;
-    if (!st.selectedIds.has(id)) {
-      st.selectedIds.clear();
-      st.selectedIds.add(id);
-      st.anchorId = id;
-      syncDualPaneSelectionClasses(side);
-    }
-    e.dataTransfer.effectAllowed = "copyMove";
-    e.dataTransfer.setData(
-      "application/x-driveflow-dual",
-      JSON.stringify({ side, ids: Array.from(st.selectedIds) })
-    );
+    if (!id || !st.email) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let dragging = false;
+    let cancelled = false;
+    let dragIds = st.selectedIds.has(id) && st.selectedIds.size > 0 ? Array.from(st.selectedIds) : [id];
+    let lastX = startX;
+    let lastY = startY;
+    let lastShift = e.shiftKey;
+    let ghostEl = null;
+    let currentTarget = null;
+
+    const clearHighlights = () => {
+      document.querySelectorAll(".dual-pane.drag-over").forEach((el) => el.classList.remove("drag-over"));
+      document
+        .querySelectorAll(".exp-item.drop-folder-target, .crumb-btn.drop-folder-target")
+        .forEach((el) => el.classList.remove("drop-folder-target"));
+    };
+
+    const resolveDropTarget = (x, y) => {
+      const hit = document.elementFromPoint(x, y);
+      const paneHit = hit?.closest?.(".dual-pane");
+      const targetSide = paneHit?.dataset?.pane;
+      if (!targetSide || targetSide === side) return null;
+      const dstSt = dualState[targetSide];
+      if (!dstSt || !dstSt.email) return null;
+
+      const folderEl = hit.closest('.exp-item[data-folder="1"]');
+      if (folderEl && paneHit.contains(folderEl)) {
+        const fid = folderEl.dataset.id;
+        const fItem = (dstSt.items || []).find((x) => x.id === fid);
+        if (fItem) {
+          return {
+            dstSide: targetSide,
+            paneEl: paneHit,
+            highlightEl: folderEl,
+            folder: { id: fItem.id, name: fItem.name || "Thư mục" },
+          };
+        }
+      }
+
+      const crumbEl = hit.closest(".crumb-btn[data-fid]");
+      if (crumbEl && paneHit.contains(crumbEl)) {
+        return {
+          dstSide: targetSide,
+          paneEl: paneHit,
+          highlightEl: crumbEl,
+          folder: { id: crumbEl.dataset.fid || "root", name: crumbEl.dataset.fname || "My Drive" },
+        };
+      }
+
+      const cur = (dstSt.stack && dstSt.stack[dstSt.stack.length - 1]) || { id: "root", name: "My Drive" };
+      return {
+        dstSide: targetSide,
+        paneEl: paneHit,
+        highlightEl: null,
+        folder: { id: cur.id || "root", name: cur.name || "My Drive" },
+      };
+    };
+
+    const updateGhostAndTargets = (x, y, shiftPressed) => {
+      lastX = x;
+      lastY = y;
+      lastShift = shiftPressed;
+      if (ghostEl) {
+        ghostEl.style.left = `${Math.min(window.innerWidth - 220, x + 14)}px`;
+        ghostEl.style.top = `${Math.min(window.innerHeight - 64, y + 14)}px`;
+      }
+      clearHighlights();
+      currentTarget = resolveDropTarget(x, y);
+      const subEl = ghostEl?.querySelector(".ghost-sub");
+      if (currentTarget) {
+        currentTarget.paneEl.classList.add("drag-over");
+        if (currentTarget.highlightEl) {
+          currentTarget.highlightEl.classList.add("drop-folder-target");
+        }
+        ghostEl?.classList.toggle("is-move", shiftPressed);
+        if (subEl) {
+          subEl.textContent = `${shiftPressed ? "⇉ Chuyển hẳn" : "→ Chép"} vào "${currentTarget.folder.name}" · Giữ Shift = Chuyển`;
+        }
+      } else {
+        ghostEl?.classList.remove("is-move");
+        if (subEl) {
+          const targetLabel = otherSide === "right" ? "Phải" : "Trái";
+          subEl.textContent = `Kéo sang khung ${targetLabel} để thả · Esc để huỷ`;
+        }
+      }
+    };
+
+    const onMove = (mv) => {
+      if (cancelled) return;
+      if (!dragging && Math.hypot(mv.clientX - startX, mv.clientY - startY) < 6) return;
+      if (!dragging) {
+        dragging = true;
+        if (!st.selectedIds.has(id)) {
+          st.selectedIds.clear();
+          st.selectedIds.add(id);
+          st.anchorId = id;
+          syncDualPaneSelectionClasses(side);
+          dragIds = [id];
+        }
+        listEl.querySelectorAll(".exp-item").forEach((el) => {
+          if (dragIds.includes(el.dataset.id)) el.classList.add("dragging-source");
+        });
+        const firstItem = (st.items || []).find((x) => x.id === dragIds[0]);
+        const titleText =
+          dragIds.length > 1
+            ? `📦 ${dragIds.length} mục đã chọn`
+            : `${firstItem?.is_folder ? "📁" : "📄"} ${firstItem?.name || "1 mục"}`;
+        ghostEl = document.createElement("div");
+        ghostEl.className = "dual-drag-ghost";
+        ghostEl.innerHTML = `<div class="ghost-main">${escapeHtml(titleText)}</div><div class="ghost-sub"></div>`;
+        document.body.appendChild(ghostEl);
+      }
+      updateGhostAndTargets(mv.clientX, mv.clientY, mv.shiftKey);
+    };
+
+    const onKey = (kv) => {
+      if (!dragging) return;
+      if (kv.key === "Escape") {
+        cleanup(false);
+        return;
+      }
+      if (kv.key === "Shift") {
+        updateGhostAndTargets(lastX, lastY, kv.shiftKey);
+      }
+    };
+
+    const cleanup = (commitDrop, shiftAtDrop = lastShift) => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keyup", onKey);
+      window.removeEventListener("blur", onBlur);
+      clearHighlights();
+      listEl.querySelectorAll(".exp-item.dragging-source").forEach((el) => el.classList.remove("dragging-source"));
+      if (ghostEl) {
+        ghostEl.remove();
+        ghostEl = null;
+      }
+      if (dragging) {
+        dualJustDragged = true;
+        setTimeout(() => {
+          dualJustDragged = false;
+        }, 40);
+      }
+      const dropInfo = commitDrop && !cancelled ? currentTarget : null;
+      cancelled = true;
+      currentTarget = null;
+      if (dropInfo) {
+        startDualTransfer(side, dropInfo.dstSide, shiftAtDrop ? "move" : "copy", dragIds, dropInfo.folder);
+      }
+    };
+
+    const onUp = (upEv) => {
+      if (dragging && !cancelled) {
+        updateGhostAndTargets(upEv.clientX, upEv.clientY, upEv.shiftKey);
+      }
+      cleanup(true, upEv.shiftKey);
+    };
+
+    const onBlur = () => cleanup(false);
+
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("keyup", onKey);
+    window.addEventListener("blur", onBlur);
   });
 
   const paneEl = $(dom.pane);
   paneEl?.addEventListener("dragenter", (e) => {
     const types = Array.from(e.dataTransfer?.types || []);
-    if (types.includes("application/x-driveflow-dual") || types.includes("Files")) {
+    if (types.includes("Files")) {
       paneEl.classList.add("drag-over");
-      if (types.includes("Files")) updateOsDropTarget(side);
+      updateOsDropTarget(side);
     }
   });
   paneEl?.addEventListener("dragover", (e) => {
     const types = Array.from(e.dataTransfer?.types || []);
-    if (types.includes("application/x-driveflow-dual") || types.includes("Files")) {
+    if (types.includes("Files")) {
       e.preventDefault();
       paneEl.classList.add("drag-over");
-      if (types.includes("Files")) updateOsDropTarget(side);
+      updateOsDropTarget(side);
     }
   });
   paneEl?.addEventListener("dragleave", (e) => {
@@ -4857,19 +5067,8 @@ function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
       paneEl.classList.remove("drag-over");
     }
   });
-  paneEl?.addEventListener("drop", (e) => {
+  paneEl?.addEventListener("drop", () => {
     paneEl.classList.remove("drag-over");
-    const raw = e.dataTransfer?.getData("application/x-driveflow-dual");
-    if (!raw) return;
-    e.preventDefault();
-    try {
-      const payload = JSON.parse(raw);
-      if (payload && payload.side && payload.side !== side) {
-        startDualTransfer(payload.side, side, e.shiftKey ? "move" : "copy", payload.ids);
-      } else if (payload && payload.side === otherSide) {
-        startDualTransfer(otherSide, side, e.shiftKey ? "move" : "copy", payload.ids);
-      }
-    } catch (_) {}
   });
 });
 

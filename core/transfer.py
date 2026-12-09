@@ -148,7 +148,7 @@ class TransferJob:
 class CrossAccountTransferManager:
     """Transfers files & nested folders directly between two Google Drive accounts."""
 
-    WORKERS = 14
+    WORKERS = 24
 
     def __init__(
         self,
@@ -176,7 +176,7 @@ class CrossAccountTransferManager:
         sess = getattr(self._thread_local, "session", None)
         if sess is None:
             sess = requests.Session()
-            adapter = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=32)
+            adapter = requests.adapters.HTTPAdapter(pool_connections=48, pool_maxsize=48)
             sess.mount("https://", adapter)
             self._thread_local.session = sess
         return sess
@@ -769,7 +769,7 @@ class CrossAccountTransferManager:
                     pass
             folder_shared_all_ok = ok_cnt == len(job.src_folder_ids)
             if folder_perms_to_cleanup:
-                # Let Google Drive propagate inherited folder ACL before bursting 14 copy threads
+                # Let Google Drive propagate inherited folder ACL before bursting copy threads
                 time.sleep(0.4)
 
         loose_file_ids = {
@@ -782,10 +782,37 @@ class CrossAccountTransferManager:
         self._emit_jobs()
 
         progress_lock = threading.Lock()
+        rate_lock = threading.Lock()
+        rate_until = [0.0]
+        batch_lock = threading.Lock()
+        pending_ui_items: list[dict[str, Any]] = []
+        last_item_flush = [time.time()]
+        use_batch_items = len(pending) > 25
         transfer_start = time.time()
         last_emit = [transfer_start]
         session_bytes = [0]
         fallback_logged = [False]
+
+        def flush_ui_items(force: bool = False) -> None:
+            batch: list[dict[str, Any]] = []
+            with batch_lock:
+                if not pending_ui_items:
+                    return
+                now = time.time()
+                if force or len(pending_ui_items) >= 30 or (now - last_item_flush[0] >= 0.4):
+                    batch = pending_ui_items[:]
+                    pending_ui_items.clear()
+                    last_item_flush[0] = now
+            if batch:
+                self.on_event("explorer_items_batch", batch)
+
+        def emit_item_added(payload: dict[str, Any]) -> None:
+            if not use_batch_items:
+                self.on_event("explorer_item_added", payload)
+                return
+            with batch_lock:
+                pending_ui_items.append(payload)
+            flush_ui_items(force=False)
 
         def report_progress(nbytes: int, force_emit: bool = False) -> None:
             with progress_lock:
@@ -802,8 +829,9 @@ class CrossAccountTransferManager:
                     last_emit[0] = now
                     self._emit_jobs(force_save=False)
 
+        worker_count = min(self.WORKERS, max(1, len(pending)))
         try:
-            with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
                 futs = {
                     pool.submit(
                         self._transfer_one,
@@ -814,6 +842,9 @@ class CrossAccountTransferManager:
                         report_progress,
                         skip_per_file_perm=bool(folder_shared_all_ok and t.src_id not in loose_file_ids),
                         fallback_logged=fallback_logged,
+                        rate_lock=rate_lock,
+                        rate_until=rate_until,
+                        emit_item_cb=emit_item_added,
                     ): t
                     for t in pending
                 }
@@ -825,6 +856,7 @@ class CrossAccountTransferManager:
                         status, err = fut.result()
                     except Exception as exc:
                         status, err = "error", str(exc)
+                    should_emit = False
                     with progress_lock:
                         if status == "ok":
                             job.completed_files += 1
@@ -841,9 +873,15 @@ class CrossAccountTransferManager:
                             task.error_message = err or f"Lỗi chuyển '{task.name}'"
                             if err:
                                 self._log("error", err)
-                        job.elapsed_sec = prev_elapsed + (time.time() - start_time)
-                    self._emit_jobs(force_save=False)
+                        now = time.time()
+                        job.elapsed_sec = prev_elapsed + (now - start_time)
+                        if now - last_emit[0] >= 0.25:
+                            last_emit[0] = now
+                            should_emit = True
+                    if should_emit:
+                        self._emit_jobs(force_save=False)
         finally:
+            flush_ui_items(force=True)
             for root_fid, perm_id in folder_perms_to_cleanup:
                 try:
                     src_svc.permissions().delete(
@@ -951,6 +989,61 @@ class CrossAccountTransferManager:
             put_resp.raise_for_status()
             return put_resp.json()
 
+    def _fast_server_copy(
+        self,
+        job: TransferJob,
+        task: TransferFileTask,
+        target_name: str,
+        dst_svc: Any,
+    ) -> dict[str, Any]:
+        """Execute server-side files.copy via keep-alive requests.Session when token is available,
+        or fall back to googleapiclient service for mock/compat auth backends."""
+        tok_fn = getattr(self.auth, "get_access_token_for_account", None)
+        tok = tok_fn(job.dst_email) if callable(tok_fn) else None
+        if not tok:
+            return (
+                dst_svc.files()
+                .copy(
+                    fileId=task.src_id,
+                    body={"name": target_name, "parents": [task.dst_parent_id]},
+                    supportsAllDrives=True,
+                    fields="id,name,mimeType,size,modifiedTime",
+                )
+                .execute()
+            )
+
+        sess = self._get_session()
+        url = (
+            f"https://www.googleapis.com/drive/v3/files/{task.src_id}/copy"
+            "?supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime"
+        )
+        body_bytes = json.dumps({"name": target_name, "parents": [task.dst_parent_id]}).encode("utf-8")
+        resp = sess.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            data=body_bytes,
+            timeout=45,
+        )
+        if resp.status_code == 401:
+            ref_fn = getattr(self.auth, "force_refresh_token", None)
+            new_tok = ref_fn(job.dst_email) if callable(ref_fn) else None
+            if new_tok:
+                resp = sess.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {new_tok}",
+                        "Content-Type": "application/json; charset=UTF-8",
+                    },
+                    data=body_bytes,
+                    timeout=45,
+                )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:320]}")
+        return resp.json()
+
     def _transfer_one(
         self,
         job: TransferJob,
@@ -960,6 +1053,9 @@ class CrossAccountTransferManager:
         report_progress: Callable[[int, bool], None],
         skip_per_file_perm: bool = False,
         fallback_logged: Optional[list[bool]] = None,
+        rate_lock: Optional[threading.Lock] = None,
+        rate_until: Optional[list[float]] = None,
+        emit_item_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> tuple[str, str]:
         if self._is_stopped(job):
             return "stopped", ""
@@ -1008,25 +1104,25 @@ class CrossAccountTransferManager:
             except Exception:
                 return None
 
+        def _wait_rate_window() -> None:
+            if rate_lock is None or rate_until is None:
+                return
+            with rate_lock:
+                wait_sec = rate_until[0] - time.time()
+            if wait_sec > 0.02:
+                time.sleep(min(wait_sec, 4.0))
+
         try:
             if not same_account and job.dst_email and not skip_per_file_perm:
                 temp_perm_id = _grant_per_file_perm()
 
             last_copy_exc: Optional[Exception] = None
-            for attempt in range(4):
+            for attempt in range(5):
                 if self._is_stopped(job):
                     return "stopped", ""
+                _wait_rate_window()
                 try:
-                    copied_meta = (
-                        dst_svc.files()
-                        .copy(
-                            fileId=task.src_id,
-                            body={"name": target_name, "parents": [task.dst_parent_id]},
-                            supportsAllDrives=True,
-                            fields="id,name,mimeType,size,modifiedTime,webViewLink,thumbnailLink,hasThumbnail",
-                        )
-                        .execute()
-                    )
+                    copied_meta = self._fast_server_copy(job, task, target_name, dst_svc)
                     task.method = "server_copy"
                     last_copy_exc = None
                     break
@@ -1037,10 +1133,14 @@ class CrossAccountTransferManager:
                         break
                     is_rate = any(k in low_err for k in ("429", "userratelimitexceeded", "ratelimitexceeded", "500", "502", "503", "504", "timed out"))
                     is_not_found_or_acl = ("404" in low_err or "notfound" in low_err or "file not found" in low_err)
-                    if is_rate and attempt < 3:
-                        time.sleep((0.45 * (2 ** attempt)) + random.uniform(0.05, 0.35))
+                    if is_rate and attempt < 4:
+                        delay = min(5.0, (0.4 * (2 ** attempt)) + random.uniform(0.05, 0.35))
+                        if rate_lock is not None and rate_until is not None:
+                            with rate_lock:
+                                rate_until[0] = max(rate_until[0], time.time() + min(1.8, delay * 0.55))
+                        time.sleep(delay)
                         continue
-                    if is_not_found_or_acl and attempt < 3:
+                    if is_not_found_or_acl and attempt < 4:
                         if not same_account and job.dst_email and temp_perm_id is None:
                             temp_perm_id = _grant_per_file_perm()
                         time.sleep(0.3 * (attempt + 1))
@@ -1083,25 +1183,26 @@ class CrossAccountTransferManager:
                 task.copied_id = copied_meta["id"]
                 with dst_lock:
                     existing_by_dst.setdefault(task.dst_parent_id, {})[target_name] = copied_meta
-                self.on_event(
-                    "explorer_item_added",
-                    {
-                        "account_email": job.dst_email,
-                        "parent_id": task.dst_parent_id,
-                        "item": {
-                            "id": copied_meta["id"],
-                            "name": copied_meta.get("name") or target_name,
-                            "mimeType": copied_meta.get("mimeType") or task.mime_type,
-                            "is_folder": False,
-                            "size": int(copied_meta.get("size") or task.size or 0),
-                            "modifiedTime": (copied_meta.get("modifiedTime") or time.strftime("%Y-%m-%d %H:%M"))[:16].replace("T", " "),
-                            "webViewLink": copied_meta.get("webViewLink") or f"https://drive.google.com/file/d/{copied_meta['id']}/view",
-                            "shared": False,
-                            "thumbnailLink": copied_meta.get("thumbnailLink") or "",
-                            "hasThumbnail": bool(copied_meta.get("hasThumbnail", False)),
-                        },
+                added_payload = {
+                    "account_email": job.dst_email,
+                    "parent_id": task.dst_parent_id,
+                    "item": {
+                        "id": copied_meta["id"],
+                        "name": copied_meta.get("name") or target_name,
+                        "mimeType": copied_meta.get("mimeType") or task.mime_type,
+                        "is_folder": False,
+                        "size": int(copied_meta.get("size") or task.size or 0),
+                        "modifiedTime": (copied_meta.get("modifiedTime") or time.strftime("%Y-%m-%d %H:%M"))[:16].replace("T", " "),
+                        "webViewLink": copied_meta.get("webViewLink") or f"https://drive.google.com/file/d/{copied_meta['id']}/view",
+                        "shared": False,
+                        "thumbnailLink": copied_meta.get("thumbnailLink") or "",
+                        "hasThumbnail": bool(copied_meta.get("hasThumbnail", False)),
                     },
-                )
+                }
+                if emit_item_cb is not None:
+                    emit_item_cb(added_payload)
+                else:
+                    self.on_event("explorer_item_added", added_payload)
 
             task.completed = True
             task.status = "done"

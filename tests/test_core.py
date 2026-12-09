@@ -2478,7 +2478,7 @@ def test_transfer_folder_level_permission_and_concurrency(tmp_path: Path):
     mgr._process_job(job)
     assert job.status == "done"
     assert job.completed_files == 3
-    assert mgr.WORKERS == 14
+    assert mgr.WORKERS == 24
     # Folder permission granted ONLY ONCE on root_fld_7h (zero per-file permission overhead!)
     assert perm_creates == [("root_fld_7h", "dst@gmail.com")]
     assert perm_deletes == [("root_fld_7h", "p_root_fld_7h")]
@@ -2511,6 +2511,146 @@ def test_updater_waits_for_os_asset_before_notifying(monkeypatch):
     )
     assert info_with_win["has_update"] is True
     assert info_with_win["can_auto_install"] is True
+
+
+def test_transfer_fast_http_copy_rate_limit_and_batch_events(tmp_path: Path, monkeypatch):
+    import json as py_json
+    import threading
+    from core import transfer as tr_mod
+    from core.transfer import CrossAccountTransferManager, TransferJob
+
+    monkeypatch.setattr(tr_mod.time, "sleep", lambda _s: None)
+
+    class Exec:
+        def __init__(self, data):
+            self._data = data
+
+        def execute(self):
+            return self._data
+
+    src_items = [
+        {"id": f"raw_{i}", "name": f"IMG_{i:04d}.NEF", "mimeType": "image/x-nikon-nef", "size": "2048"}
+        for i in range(30)
+    ]
+
+    class SrcFiles:
+        def list(self, **kwargs):
+            return Exec({"files": src_items})
+
+    class SrcPerms:
+        def create(self, fileId, body, **kwargs):
+            return Exec({"id": "perm_folder"})
+
+        def delete(self, fileId, permissionId, **kwargs):
+            return Exec({})
+
+    class SrcSvc:
+        def files(self): return SrcFiles()
+        def permissions(self): return SrcPerms()
+
+    class DstAbout:
+        def get(self, fields="storageQuota"):
+            return Exec({"storageQuota": {"limit": "0", "usage": "0"}})
+
+    class DstFiles:
+        def list(self, **kwargs):
+            return Exec({"files": []})
+
+        def create(self, body, **kwargs):
+            return Exec({"id": "dst_fld", "name": body["name"]})
+
+        def copy(self, **kwargs):
+            raise AssertionError("Should use keep-alive HTTP session when access token is available")
+
+    class DstSvc:
+        def about(self): return DstAbout()
+        def files(self): return DstFiles()
+
+    token_state = {"val": "tok_old", "refreshed": 0}
+
+    class FastAuth:
+        def get_service_for_account(self, email):
+            return SrcSvc() if email == "src@gmail.com" else DstSvc()
+
+        def get_access_token_for_account(self, email):
+            return token_state["val"]
+
+        def force_refresh_token(self, email):
+            token_state["refreshed"] += 1
+            token_state["val"] = "tok_new"
+            return token_state["val"]
+
+    events = []
+    mgr = CrossAccountTransferManager(
+        auth=FastAuth(),
+        on_event=lambda et, p: events.append((et, p)),
+        history_path=tmp_path / "tr_http.json",
+    )
+
+    seen_lock = threading.Lock()
+    state = {"rate_hits": 0, "posts": 0}
+
+    class FakeResp:
+        def __init__(self, code, data=None, text=""):
+            self.status_code = code
+            self._data = data or {}
+            self.text = text
+
+        def json(self):
+            return self._data
+
+    class FakeSess:
+        def post(self, url, headers=None, data=None, timeout=45):
+            assert "fields=id,name,mimeType,size,modifiedTime" in url
+            with seen_lock:
+                state["posts"] += 1
+            if headers.get("Authorization") == "Bearer tok_old":
+                return FakeResp(401, text="expired")
+            with seen_lock:
+                if state["rate_hits"] == 0 and "raw_5" in url:
+                    state["rate_hits"] += 1
+                    return FakeResp(429, text="userRateLimitExceeded")
+            fid = url.split("/files/")[1].split("/copy")[0]
+            body = py_json.loads(data.decode("utf-8"))
+            return FakeResp(
+                200,
+                {
+                    "id": f"copied_{fid}",
+                    "name": body["name"],
+                    "mimeType": "image/x-nikon-nef",
+                    "size": "2048",
+                },
+            )
+
+    mgr._get_session = lambda: FakeSess()
+
+    job = TransferJob(
+        job_id="tr_http",
+        src_email="src@gmail.com",
+        dst_email="dst@gmail.com",
+        items=[{"id": "src_raw_dir", "name": "RAW Batch", "is_folder": True}],
+        dst_folder_id="dst_parent",
+        dst_folder_name="2026",
+        mode="copy",
+        notify_on_done=False,
+    )
+    with mgr._lock:
+        mgr._jobs["tr_http"] = job
+        mgr._job_order = ["tr_http"]
+
+    mgr._process_job(job)
+    assert job.status == "done"
+    assert job.completed_files == 30
+    assert token_state["refreshed"] >= 1
+    assert state["rate_hits"] == 1
+    assert job.to_dict()["server_copy_count"] == 30
+    assert job.to_dict()["stream_bridge_count"] == 0
+    # Jobs > 25 coalesce copied files into explorer_items_batch events instead of 30 single-file events
+    single_added = [p for et, p in events if et == "explorer_item_added"]
+    batch_added = [p for et, p in events if et == "explorer_items_batch"]
+    assert len(single_added) == 1 and single_added[0]["item"]["is_folder"] is True
+    assert sum(len(b) for b in batch_added) == 30
+
 
 
 

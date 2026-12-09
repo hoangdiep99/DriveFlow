@@ -2867,6 +2867,75 @@ body {
   font-size: 12.5px;
 }
 
+.bridge-hint {
+  font-size: 10.5px;
+  line-height: 1.3;
+  text-align: center;
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px dashed rgba(56, 189, 248, 0.32);
+  border-radius: 8px;
+  padding: 5px 6px;
+  margin-bottom: 2px;
+  user-select: none;
+}
+.bridge-hint span {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.exp-item.dragging-source {
+  opacity: 0.48;
+  border-style: dashed;
+}
+
+.exp-item.drop-folder-target {
+  background: rgba(56, 189, 248, 0.24) !important;
+  border-color: #38bdf8 !important;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.32);
+}
+
+.crumb-btn.drop-folder-target {
+  background: rgba(56, 189, 248, 0.25);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+
+.dual-drag-ghost {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.52);
+  color: #f8fafc;
+  font-size: 12.5px;
+  max-width: 300px;
+  backdrop-filter: blur(8px);
+}
+.dual-drag-ghost .ghost-main {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dual-drag-ghost .ghost-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #7dd3fc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dual-drag-ghost.is-move {
+  border-color: rgba(251, 191, 36, 0.78);
+}
+.dual-drag-ghost.is-move .ghost-sub {
+  color: #fcd34d;
+}
+
 .hidden {
   display: none !important;
 }

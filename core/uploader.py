@@ -320,13 +320,33 @@ class DriveExplorer:
         if meta.get("mimeType") == FOLDER_MIME:
             new_folder = self.create_folder(target_parent_id, meta.get("name") or "Folder", account_email=account_email)
             children = self.list_folder(file_id, account_email=account_email)
-            for child in children.get("items", []):
-                self.copy_item(child["id"], new_folder["id"], account_email=account_email)
+            items = children.get("items", [])
+            if not items:
+                return
+            files_only = [c for c in items if c.get("mimeType") != FOLDER_MIME and not c.get("is_folder")]
+            subfolders = [c for c in items if c.get("mimeType") == FOLDER_MIME or c.get("is_folder")]
+            if files_only:
+                def _copy_child_file(ch: dict[str, Any]) -> None:
+                    c_svc = self._require_service(account_email)
+                    c_svc.files().copy(
+                        fileId=ch["id"],
+                        body={"name": ch.get("name"), "parents": [new_folder["id"]]},
+                        supportsAllDrives=True,
+                        fields="id,name,mimeType",
+                    ).execute()
+
+                with ThreadPoolExecutor(max_workers=min(16, len(files_only))) as pool:
+                    futs = [pool.submit(_copy_child_file, ch) for ch in files_only]
+                    for fut in as_completed(futs):
+                        fut.result()
+            for sub in subfolders:
+                self.copy_item(sub["id"], new_folder["id"], account_email=account_email)
         else:
             svc.files().copy(
                 fileId=file_id,
                 body={"name": meta.get("name"), "parents": [target_parent_id or "root"]},
                 supportsAllDrives=True,
+                fields="id,name,mimeType",
             ).execute()
 
 
@@ -597,7 +617,7 @@ class UploadManager:
                     ]
                 self._history_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = self._history_path.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                tmp.write_text(json.dumps(data, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
                 os.replace(tmp, self._history_path)
                 self._last_history_save = time.monotonic()
             except Exception:
@@ -1204,7 +1224,7 @@ class UploadManager:
                 remote_sz = int(existing.get("size") or 0)
                 remote_md5 = existing.get("md5Checksum") or ""
                 same_md5: Optional[bool] = None
-                if remote_md5 and local_sz == remote_sz and local_sz <= 128 * 1024 * 1024:
+                if remote_md5 and local_sz == remote_sz and len(conflicts) < 25 and local_sz <= 16 * 1024 * 1024:
                     try:
                         same_md5 = compute_file_md5(fpath) == remote_md5
                     except Exception:
@@ -1377,11 +1397,36 @@ class UploadManager:
         self._emit_jobs()
 
         progress_lock = threading.Lock()
+        batch_lock = threading.Lock()
+        pending_ui_items: list[dict[str, Any]] = []
+        last_item_flush = [time.time()]
+        use_batch_items = len(pending) > 25
         transfer_start = time.time()
         last_emit = [transfer_start]
         speed_window = [transfer_start, 0]
         session_bytes = [0]
         ema_speed = [0.0]
+
+        def flush_ui_items(force: bool = False) -> None:
+            batch: list[dict[str, Any]] = []
+            with batch_lock:
+                if not pending_ui_items:
+                    return
+                now = time.time()
+                if force or len(pending_ui_items) >= 30 or (now - last_item_flush[0] >= 0.4):
+                    batch = pending_ui_items[:]
+                    pending_ui_items.clear()
+                    last_item_flush[0] = now
+            if batch:
+                self.on_event("explorer_items_batch", batch)
+
+        def emit_item_added(payload: dict[str, Any]) -> None:
+            if not use_batch_items:
+                self.on_event("explorer_item_added", payload)
+                return
+            with batch_lock:
+                pending_ui_items.append(payload)
+            flush_ui_items(force=False)
 
         def on_chunk(nbytes: int, counted_for_speed: bool = True) -> None:
             with progress_lock:
@@ -1405,7 +1450,7 @@ class UploadManager:
                     remaining, ema_speed[0], session_bytes[0], now - transfer_start
                 )
                 job.elapsed_sec = prev_elapsed + (now - start_time)
-                if now - last_emit[0] >= 0.2:
+                if now - last_emit[0] >= 0.25:
                     last_emit[0] = now
                     self._emit_jobs(force_save=False)
 
@@ -1419,6 +1464,7 @@ class UploadManager:
                 self._workers_cond.notify_all()
 
         with ThreadPoolExecutor(max_workers=max_pool_workers) as pool:
+            job._emit_item_cb = emit_item_added if use_batch_items else None
             try:
                 while True:
                     done_batch: list[tuple[Any, UploadFileTask]] = []
@@ -1448,6 +1494,7 @@ class UploadManager:
                         if not done_batch and not should_stop and not finished_all:
                             self._workers_cond.wait(timeout=0.5)
 
+                    should_emit_done = False
                     for fut, task in done_batch:
                         try:
                             status, err = fut.result()
@@ -1470,14 +1517,20 @@ class UploadManager:
                                 task.error_message = err or f"Lỗi tải lên '{task.name}'"
                                 if err:
                                     self._log("error", err)
-                            job.elapsed_sec = prev_elapsed + (time.time() - start_time)
+                            now = time.time()
+                            job.elapsed_sec = prev_elapsed + (now - start_time)
+                            if now - last_emit[0] >= 0.25:
+                                last_emit[0] = now
+                                should_emit_done = True
 
-                    if done_batch:
+                    if should_emit_done:
                         self._emit_jobs(force_save=False)
 
                     if self._is_stopped(job) or (pending_idx >= total_pending and not active_futures):
                         break
             finally:
+                job._emit_item_cb = None
+                flush_ui_items(force=True)
                 for f in list(active_futures.keys()):
                     f.cancel()
 
@@ -1513,6 +1566,7 @@ class UploadManager:
         mime_type: str,
         overwrite_id: Optional[str] = None,
         account_email: str = "",
+        emit_item_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         """Emit complete Drive item payload to Explorer right as each uploaded file completes."""
         meta: dict[str, Any] = {}
@@ -1525,25 +1579,26 @@ class UploadManager:
         file_id = meta.get("id") or overwrite_id or ""
         if not file_id:
             return
-        self.on_event(
-            "explorer_item_added",
-            {
-                "account_email": account_email,
-                "parent_id": task.drive_parent_id,
-                "item": {
-                    "id": file_id,
-                    "name": meta.get("name") or task.name,
-                    "mimeType": meta.get("mimeType") or mime_type,
-                    "is_folder": False,
-                    "size": int(meta.get("size") or task.size or 0),
-                    "modifiedTime": (meta.get("modifiedTime") or time.strftime("%Y-%m-%d %H:%M"))[:16].replace("T", " "),
-                    "webViewLink": meta.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view",
-                    "shared": False,
-                    "thumbnailLink": meta.get("thumbnailLink") or "",
-                    "hasThumbnail": bool(meta.get("hasThumbnail", False)),
-                },
+        payload = {
+            "account_email": account_email,
+            "parent_id": task.drive_parent_id,
+            "item": {
+                "id": file_id,
+                "name": meta.get("name") or task.name,
+                "mimeType": meta.get("mimeType") or mime_type,
+                "is_folder": False,
+                "size": int(meta.get("size") or task.size or 0),
+                "modifiedTime": (meta.get("modifiedTime") or time.strftime("%Y-%m-%d %H:%M"))[:16].replace("T", " "),
+                "webViewLink": meta.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view",
+                "shared": False,
+                "thumbnailLink": meta.get("thumbnailLink") or "",
+                "hasThumbnail": bool(meta.get("hasThumbnail", False)),
             },
-        )
+        }
+        if emit_item_cb is not None:
+            emit_item_cb(payload)
+        else:
+            self.on_event("explorer_item_added", payload)
 
     def _upload_one(
         self,
@@ -1687,7 +1742,14 @@ class UploadManager:
                     task.completed = True
                     task.status = "done"
                     task.overwritten = bool(overwrite_id)
-                    self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id, account_email=job.account_email)
+                    self._emit_uploaded_item(
+                        task,
+                        put_resp,
+                        mime_type,
+                        overwrite_id=overwrite_id,
+                        account_email=job.account_email,
+                        emit_item_cb=getattr(job, "_emit_item_cb", None),
+                    )
                     return "ok", ""
 
                 with open(task.local_path, "rb") as f:
@@ -1747,7 +1809,14 @@ class UploadManager:
                             task.status = "done"
                             task.overwritten = bool(overwrite_id)
                             consecutive_errors = 0
-                            self._emit_uploaded_item(task, put_resp, mime_type, overwrite_id=overwrite_id, account_email=job.account_email)
+                            self._emit_uploaded_item(
+                                task,
+                                put_resp,
+                                mime_type,
+                                overwrite_id=overwrite_id,
+                                account_email=job.account_email,
+                                emit_item_cb=getattr(job, "_emit_item_cb", None),
+                            )
                             return "ok", ""
 
                         if put_resp.status_code == 308:

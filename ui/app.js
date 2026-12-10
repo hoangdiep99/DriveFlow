@@ -2041,7 +2041,8 @@ function showBlankContextMenu(x, y) {
 function copySelected(mode) {
   const ids = Array.from(expSelectedIds);
   if (!ids.length) return;
-  expClipboard = { mode, ids };
+  const items = ids.map((id) => getItemById(id)).filter(Boolean);
+  expClipboard = { mode, ids, items };
   syncExplorerSelectionClasses();
   appendLog({
     ts: new Date().toTimeString().slice(0, 8),
@@ -2087,14 +2088,25 @@ async function pasteHere() {
   if (expClipboard.ids.length > 0) {
     const mode = expClipboard.mode || "copy";
     const ids = [...expClipboard.ids];
-    if (mode === "cut") expClipboard = { mode: null, ids: [] };
+    const itemsHint = Array.isArray(expClipboard.items) ? expClipboard.items : [];
+    if (mode === "cut") expClipboard = { mode: null, ids: [], items: [] };
     syncExplorerSelectionClasses();
-    const res = await window.pywebview.api.explorer_paste_drive_items(mode, ids, cur.id);
+    const res = await window.pywebview.api.explorer_paste_drive_items(
+      mode,
+      ids,
+      cur.id,
+      cur.name || "My Drive",
+      lastAuthEmail || "",
+      itemsHint
+    );
     if (res && res.ok) {
+      if (res.queued_transfer) {
+        $("transferQueueWrap")?.classList.remove("hidden");
+      }
       appendLog({
         ts: new Date().toTimeString().slice(0, 8),
         level: "info",
-        message: `${mode === "cut" ? "Đang di chuyển" : "Đang sao chép"} ${ids.length} mục vào '${cur.name}'...`,
+        message: `${mode === "cut" ? "Đang di chuyển" : "Đã đưa vào hàng đợi sao chép tốc độ cao"} ${ids.length} mục vào '${cur.name}'...`,
       });
     } else if (res && res.error) {
       alert(res.error);
@@ -4651,6 +4663,8 @@ function showDualBlankContextMenu(side, x, y) {
   $("ctxDualRefresh").onclick = () => { hideContextMenu(); loadDualPane(side); };
 }
 
+let dualClipboard = { mode: null, email: "", items: [] };
+
 function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
   const side = activeDualPane || "left";
   const st = dualState[side];
@@ -4679,6 +4693,37 @@ function handleDualExplorerKeydown(e, isTypingInInput, isF2) {
     st.selectedIds = new Set(visible.map((x) => x.id));
     st.anchorId = visible[0]?.id || null;
     syncDualPaneSelectionClasses(side);
+  } else if (ctrl && (key.toLowerCase() === "c" || key.toLowerCase() === "x") && st.selectedIds.size > 0 && st.email) {
+    e.preventDefault();
+    const chosen = Array.from(st.selectedIds).map((id) => st.items.find((x) => x.id === id)).filter(Boolean);
+    if (chosen.length) {
+      dualClipboard = { mode: key.toLowerCase() === "x" ? "cut" : "copy", email: st.email, items: chosen };
+      appendLog({
+        ts: new Date().toTimeString().slice(0, 8),
+        level: "info",
+        message: `${dualClipboard.mode === "cut" ? "Đã cắt" : "Đã sao chép"} ${chosen.length} mục (${st.email}).`,
+      });
+    }
+  } else if (ctrl && key.toLowerCase() === "v" && st.email && dualClipboard.items.length > 0) {
+    e.preventDefault();
+    const cur = (st.stack && st.stack[st.stack.length - 1]) || { id: "root", name: "My Drive" };
+    const mode = dualClipboard.mode === "cut" ? "move" : "copy";
+    const itemsToSend = [...dualClipboard.items];
+    const srcEmail = dualClipboard.email;
+    if (mode === "move") dualClipboard = { mode: null, email: "", items: [] };
+    const conflictMode = srcEmail === st.email ? "rename" : ($("dualConflictSelect")?.value || "skip");
+    window.pywebview.api.transfer_start(
+      srcEmail,
+      st.email,
+      itemsToSend,
+      cur.id || "root",
+      cur.name || "My Drive",
+      mode,
+      conflictMode
+    ).then((res) => {
+      if (res && res.ok) $("transferQueueWrap")?.classList.remove("hidden");
+      else if (res && res.error) alert(res.error);
+    });
   } else if (key === "Delete" && (st.selectedIds.size > 0 || firstItem)) {
     e.preventDefault();
     dualTrashSelected(side, firstItem);

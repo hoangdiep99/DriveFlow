@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,13 @@ class AppBridge:
         self._notified_update_tag = ""
         self._last_update_check_ts = 0.0
         self._update_check_lock = threading.Lock()
+        self._ui_lock = threading.Lock()
+        self._ui_cond = threading.Condition(self._ui_lock)
+        self._ui_queue: list[tuple[str, Any]] = []
+        self._ui_coalesced: dict[str, Any] = {}
+        self._ui_coalesce_types = frozenset({"upload_jobs", "download_jobs", "transfer_jobs", "cleaner_state"})
+        self._ui_dispatcher = threading.Thread(target=self._ui_dispatch_loop, daemon=True)
+        self._ui_dispatcher.start()
 
     def _set_window(self, window: webview.Window) -> None:
         self._window = window
@@ -104,6 +112,52 @@ class AppBridge:
                 pass
             self._instance_sock = None
 
+    def _ui_dispatch_loop(self) -> None:
+        """Async non-blocking dispatcher so worker threads never stall on WebView2 evaluate_js."""
+        while True:
+            with self._ui_cond:
+                while not self._ui_queue and not self._ui_coalesced:
+                    if self._force_quit:
+                        return
+                    self._ui_cond.wait(timeout=1.0)
+                coalesced = list(self._ui_coalesced.items())
+                self._ui_coalesced.clear()
+                queued = self._ui_queue[:]
+                self._ui_queue.clear()
+
+            win = self._window
+            if not win:
+                continue
+
+            # Batch back-to-back explorer_item_added events into one DOM pass
+            batched_items: list[Any] = []
+            normal_events: list[tuple[str, Any]] = []
+            for et, pl in queued:
+                if et == "explorer_item_added":
+                    batched_items.append(pl)
+                else:
+                    if batched_items:
+                        normal_events.append(
+                            ("explorer_item_added", batched_items[0])
+                            if len(batched_items) == 1
+                            else ("explorer_items_batch", batched_items)
+                        )
+                        batched_items = []
+                    normal_events.append((et, pl))
+            if batched_items:
+                normal_events.append(
+                    ("explorer_item_added", batched_items[0])
+                    if len(batched_items) == 1
+                    else ("explorer_items_batch", batched_items)
+                )
+
+            for et, pl in normal_events + coalesced:
+                try:
+                    js_payload = json.dumps(pl, ensure_ascii=False)
+                    win.evaluate_js(f"window.onBackendEvent({json.dumps(et)}, {js_payload})")
+                except Exception:
+                    pass
+
     def _emit_to_ui(self, event_type: str, payload: Any) -> None:
         if event_type == "queue_idle" and payload.get("status") == "done":
             power_mode = self._settings.get("auto_shutdown_mode", "off")
@@ -115,11 +169,12 @@ class AppBridge:
 
         if not self._window:
             return
-        try:
-            js_payload = json.dumps(payload, ensure_ascii=False)
-            self._window.evaluate_js(f"window.onBackendEvent({json.dumps(event_type)}, {js_payload})")
-        except Exception:
-            pass
+        with self._ui_cond:
+            if event_type in self._ui_coalesce_types:
+                self._ui_coalesced[event_type] = payload
+            else:
+                self._ui_queue.append((event_type, payload))
+            self._ui_cond.notify()
 
     def _auth_payload(self) -> dict[str, Any]:
         info = self._auth.get_account_info()
@@ -570,8 +625,8 @@ class AppBridge:
         target_id = folder_id or self._current_exp_folder_id or "root"
         if target_id in VIRTUAL_ROOTS:
             return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (Drive của tôi / Shared Drive) trước khi tải lên."}
-        valid = [p for p in (paths or []) if p and Path(p).exists()]
-        if not valid:
+        raw_paths = [p for p in (paths or []) if p]
+        if not raw_paths:
             return {"ok": False, "error": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."}
 
         target_name = folder_name or self._current_exp_folder_name or "My Drive"
@@ -579,19 +634,27 @@ class AppBridge:
         workers = int(self._settings.get("upload_workers", 4) or 4)
         notify = bool(self._settings.get("notify_on_done", True))
 
-        if mode != "ask":
-            self._uploader.enqueue(
-                local_paths=valid,
-                target_folder_id=target_id,
-                target_folder_name=target_name,
-                upload_workers=workers,
-                conflict_mode=mode,
-                notify_on_done=notify,
-                account_email=account_email or "",
-            )
-            return {"ok": True, "count": len(valid)}
+        def _prepare_and_dispatch() -> None:
+            valid = [p for p in raw_paths if Path(p).exists()]
+            if not valid:
+                self._emit_to_ui(
+                    "log",
+                    {"ts": time.strftime("%H:%M:%S"), "level": "warn", "message": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."},
+                )
+                return
 
-        def _check_and_prompt() -> None:
+            if mode != "ask":
+                self._uploader.enqueue(
+                    local_paths=valid,
+                    target_folder_id=target_id,
+                    target_folder_name=target_name,
+                    upload_workers=workers,
+                    conflict_mode=mode,
+                    notify_on_done=notify,
+                    account_email=account_email or "",
+                )
+                return
+
             self._emit_to_ui(
                 "explorer_op",
                 {"busy": True, "message": "🔍 Đang kiểm tra trùng tên trên Google Drive..."},
@@ -623,8 +686,8 @@ class AppBridge:
                     account_email=account_email or "",
                 )
 
-        threading.Thread(target=_check_and_prompt, daemon=True).start()
-        return {"ok": True, "count": len(valid), "checking": True}
+        threading.Thread(target=_prepare_and_dispatch, daemon=True).start()
+        return {"ok": True, "count": len(raw_paths), "async": True}
 
     def upload_confirm_conflict(
         self,
@@ -637,22 +700,32 @@ class AppBridge:
     ) -> dict[str, Any]:
         valid_choices = ("overwrite", "skip_all", "skip_same", "keep_both")
         chosen = choice if choice in valid_choices else "skip_all"
-        valid = [p for p in (paths or []) if p and Path(p).exists()]
-        if not valid:
+        raw_paths = [p for p in (paths or []) if p]
+        if not raw_paths:
             return {"ok": False, "error": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."}
         if remember:
             self._settings["upload_conflict_mode"] = chosen
             save_settings(self._settings)
-        self._uploader.enqueue(
-            local_paths=valid,
-            target_folder_id=target_folder_id or "root",
-            target_folder_name=target_folder_name or "My Drive",
-            upload_workers=int(self._settings.get("upload_workers", 4) or 4),
-            conflict_mode=chosen,
-            notify_on_done=bool(self._settings.get("notify_on_done", True)),
-            account_email=account_email or "",
-        )
-        return {"ok": True, "choice": chosen, "remembered": bool(remember)}
+
+        workers = int(self._settings.get("upload_workers", 4) or 4)
+        notify = bool(self._settings.get("notify_on_done", True))
+
+        def _enqueue_confirmed() -> None:
+            valid = [p for p in raw_paths if Path(p).exists()]
+            if not valid:
+                return
+            self._uploader.enqueue(
+                local_paths=valid,
+                target_folder_id=target_folder_id or "root",
+                target_folder_name=target_folder_name or "My Drive",
+                upload_workers=workers,
+                conflict_mode=chosen,
+                notify_on_done=notify,
+                account_email=account_email or "",
+            )
+
+        threading.Thread(target=_enqueue_confirmed, daemon=True).start()
+        return {"ok": True, "choice": chosen, "remembered": bool(remember), "async": True}
 
     def explorer_mkdir(self, parent_id: str, name: str, account_email: str = "") -> dict[str, Any]:
         try:
@@ -735,39 +808,134 @@ class AppBridge:
         return {"ok": True, "async": True}
 
     def explorer_paste_drive_items(
-        self, mode: str, item_ids: list[str], target_folder_id: str
+        self,
+        mode: str,
+        item_ids: list[str],
+        target_folder_id: str,
+        target_folder_name: str = "",
+        account_email: str = "",
+        items_hint: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         ids = [x for x in (item_ids or []) if x]
         if not ids:
             return {"ok": False}
 
-        def _run() -> None:
-            verb = "Đang di chuyển" if mode == "cut" else "Đang sao chép"
-            self._emit_to_ui("explorer_op", {"busy": True, "message": f"{verb} {len(ids)} mục..."})
+        target_id = target_folder_id or "root"
+        email = account_email or self._auth.get_active_email() or ""
+
+        if mode != "cut":
+            dst_name = target_folder_name or (
+                "My Drive" if target_id == "root" else (self._current_exp_folder_name or "Thư mục đích")
+            )
+            hint_by_id = {
+                str(it.get("id")): it
+                for it in (items_hint or [])
+                if isinstance(it, dict) and it.get("id")
+            }
+
+            def _enqueue_copy() -> None:
+                try:
+                    missing_ids = [fid for fid in ids if fid not in hint_by_id]
+                    if missing_ids:
+                        def _fetch_meta(fid: str) -> tuple[str, dict[str, Any] | None]:
+                            try:
+                                svc = self._explorer._require_service(email)
+                                m = (
+                                    svc.files()
+                                    .get(fileId=fid, fields="id,name,mimeType,size", supportsAllDrives=True)
+                                    .execute()
+                                )
+                                return fid, m
+                            except Exception:
+                                return fid, None
+
+                        with ThreadPoolExecutor(max_workers=min(12, len(missing_ids))) as pool:
+                            for fid, meta in pool.map(_fetch_meta, missing_ids):
+                                if meta:
+                                    hint_by_id[fid] = {
+                                        "id": meta["id"],
+                                        "name": meta.get("name") or fid,
+                                        "mimeType": meta.get("mimeType") or "application/octet-stream",
+                                        "is_folder": meta.get("mimeType") == "application/vnd.google-apps.folder",
+                                        "size": int(meta.get("size") or 0),
+                                    }
+
+                    items_for_transfer: list[dict[str, Any]] = []
+                    for fid in ids:
+                        h = hint_by_id.get(fid)
+                        if h:
+                            items_for_transfer.append(
+                                {
+                                    "id": h["id"],
+                                    "name": h.get("name") or h["id"],
+                                    "mimeType": h.get("mimeType") or "application/octet-stream",
+                                    "is_folder": bool(
+                                        h.get("is_folder")
+                                        or h.get("mimeType") == "application/vnd.google-apps.folder"
+                                    ),
+                                    "size": int(h.get("size") or 0),
+                                }
+                            )
+                    if not items_for_transfer:
+                        self._emit_to_ui(
+                            "log",
+                            {"ts": time.strftime("%H:%M:%S"), "level": "error", "message": "Không tìm thấy dữ liệu nguồn để sao chép."},
+                        )
+                        return
+
+                    self._transfer.enqueue(
+                        src_email=email,
+                        dst_email=email,
+                        items=items_for_transfer,
+                        dst_folder_id=target_id,
+                        dst_folder_name=dst_name,
+                        mode="copy",
+                        conflict_mode="rename",
+                        notify_on_done=bool(self._settings.get("notify_on_done", True)),
+                    )
+                except Exception as exc:
+                    self._emit_to_ui(
+                        "log",
+                        {"ts": time.strftime("%H:%M:%S"), "level": "error", "message": f"Lỗi sao chép: {exc}"},
+                    )
+
+            threading.Thread(target=_enqueue_copy, daemon=True).start()
+            return {"ok": True, "async": True, "queued_transfer": True}
+
+        def _run_cut() -> None:
+            self._emit_to_ui("explorer_op", {"busy": True, "message": f"Đang di chuyển {len(ids)} mục..."})
             err_msg = ""
             moved_ok: list[str] = []
-            for idx, fid in enumerate(ids, 1):
-                try:
-                    if mode == "cut":
-                        self._explorer.move_item(fid, target_folder_id or "root")
-                        moved_ok.append(fid)
-                    else:
-                        self._explorer.copy_item(fid, target_folder_id or "root")
-                    if len(ids) > 1:
+            moved_lock = threading.Lock()
+
+            def _move_one(fid: str) -> None:
+                self._explorer.move_item(fid, target_id, account_email=email)
+                with moved_lock:
+                    moved_ok.append(fid)
+
+            with ThreadPoolExecutor(max_workers=min(16, len(ids))) as pool:
+                futs = [pool.submit(_move_one, fid) for fid in ids]
+                done_cnt = 0
+                for fut in futs:
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        err_msg = str(exc)
+                    done_cnt += 1
+                    if len(ids) > 1 and (done_cnt == len(ids) or done_cnt % 10 == 0):
                         self._emit_to_ui(
                             "explorer_op",
-                            {"busy": True, "message": f"{verb} {idx}/{len(ids)} mục..."},
+                            {"busy": True, "message": f"Đang di chuyển {done_cnt}/{len(ids)} mục..."},
                         )
-                except Exception as exc:
-                    err_msg = str(exc)
-            if mode == "cut" and moved_ok:
-                self._cleaner.sync_cache_move(moved_ok, target_folder_id or "root")
+
+            if moved_ok and (not account_email or account_email == self._auth.get_active_email()):
+                self._cleaner.sync_cache_move(moved_ok, target_id)
             self._emit_to_ui(
                 "explorer_op",
-                {"busy": False, "done": True, "refresh": True, "error": err_msg},
+                {"busy": False, "done": True, "refresh": True, "error": err_msg, "account_email": email},
             )
 
-        threading.Thread(target=_run, daemon=True).start()
+        threading.Thread(target=_run_cut, daemon=True).start()
         return {"ok": True, "async": True}
 
     def explorer_paste_os_files(self, folder_id: str = "", folder_name: str = "") -> dict[str, Any]:
@@ -1328,17 +1496,21 @@ def main() -> None:
             files = (e.get("dataTransfer") or {}).get("files") or []
             paths = [f.get("pywebviewFullPath") for f in files if f.get("pywebviewFullPath")]
             if paths:
-                dt = getattr(bridge, "_os_drop_target", None) or {}
-                if dt.get("layout") == "dual" and dt.get("folder_id"):
-                    bridge.explorer_upload_paths(
-                        paths,
-                        folder_id=dt.get("folder_id", "root"),
-                        folder_name=dt.get("folder_name", "My Drive"),
-                        account_email=dt.get("account_email", ""),
-                    )
-                else:
-                    bridge.explorer_upload_paths(paths)
-                bridge._emit_to_ui("explorer_dropped", {"count": len(paths)})
+                dt = dict(getattr(bridge, "_os_drop_target", None) or {})
+
+                def _handle_drop() -> None:
+                    if dt.get("layout") == "dual" and dt.get("folder_id"):
+                        bridge.explorer_upload_paths(
+                            paths,
+                            folder_id=dt.get("folder_id", "root"),
+                            folder_name=dt.get("folder_name", "My Drive"),
+                            account_email=dt.get("account_email", ""),
+                        )
+                    else:
+                        bridge.explorer_upload_paths(paths)
+                    bridge._emit_to_ui("explorer_dropped", {"count": len(paths)})
+
+                threading.Thread(target=_handle_drop, daemon=True).start()
 
         try:
             window.dom.document.events.dragover += DOMEventHandler(on_dragover, True, True)

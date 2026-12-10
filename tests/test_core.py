@@ -2652,6 +2652,122 @@ def test_transfer_fast_http_copy_rate_limit_and_batch_events(tmp_path: Path, mon
     assert sum(len(b) for b in batch_added) == 30
 
 
+def test_same_drive_copy_paste_routes_to_transfer_and_async_ui(tmp_path: Path):
+    import threading
+    import time
+    from core.config import FOLDER_MIME
+    from core.uploader import DriveExplorer
+    import main as main_mod
+
+    # 1) DriveExplorer.copy_item copies folder children in parallel
+    copied = []
+
+    class Exec:
+        def __init__(self, data):
+            self._data = data
+
+        def execute(self):
+            return self._data
+
+    class FakeFiles:
+        def get(self, fileId, **kwargs):
+            if fileId == "fld_src":
+                return Exec({"id": "fld_src", "name": "Album", "mimeType": FOLDER_MIME})
+            return Exec({"id": fileId, "name": f"{fileId}.NEF", "mimeType": "image/x-nikon-nef"})
+
+        def list(self, **kwargs):
+            return Exec({
+                "files": [
+                    {"id": "p1", "name": "1.NEF", "mimeType": "image/x-nikon-nef", "size": "100"},
+                    {"id": "p2", "name": "2.NEF", "mimeType": "image/x-nikon-nef", "size": "200"},
+                ]
+            })
+
+        def create(self, body, **kwargs):
+            return Exec({"id": "fld_dst_copy", "name": body["name"]})
+
+        def copy(self, fileId, body, **kwargs):
+            copied.append((fileId, body["parents"][0]))
+            return Exec({"id": f"c_{fileId}", "name": body["name"], "mimeType": "image/x-nikon-nef"})
+
+    class FakeSvc:
+        def files(self):
+            return FakeFiles()
+
+    exp = DriveExplorer.__new__(DriveExplorer)
+    exp._require_service = lambda email="": FakeSvc()
+    exp.copy_item("fld_src", "dst_root")
+    assert sorted(copied) == [("p1", "fld_dst_copy"), ("p2", "fld_dst_copy")]
+
+    # 2) AppBridge.explorer_paste_drive_items(mode="copy") routes same-account copy to 24-worker TransferManager
+    bridge = main_mod.AppBridge.__new__(main_mod.AppBridge)
+    bridge._settings = {"notify_on_done": False, "auto_shutdown_mode": "off"}
+    bridge._current_exp_folder_name = "Destination"
+    bridge._force_quit = False
+    bridge._ui_lock = threading.Lock()
+    bridge._ui_cond = threading.Condition(bridge._ui_lock)
+    bridge._ui_queue = []
+    bridge._ui_coalesced = {}
+    bridge._ui_coalesce_types = frozenset({"upload_jobs", "download_jobs", "transfer_jobs", "cleaner_state"})
+    bridge._explorer = exp
+
+    class FakeAuth:
+        def get_active_email(self):
+            return "user@gmail.com"
+
+    bridge._auth = FakeAuth()
+    enqueued = []
+    done_evt = threading.Event()
+
+    class FakeTransfer:
+        def enqueue(self, **kwargs):
+            enqueued.append(kwargs)
+            done_evt.set()
+            return {"job_id": "t1"}
+
+    bridge._transfer = FakeTransfer()
+    seen_js = []
+    js_evt = threading.Event()
+
+    class FakeWin:
+        def evaluate_js(self, script):
+            seen_js.append(script)
+            if "upload_jobs" in script and "[2]" in script:
+                js_evt.set()
+
+    bridge._window = FakeWin()
+    threading.Thread(target=bridge._ui_dispatch_loop, daemon=True).start()
+
+    res = bridge.explorer_paste_drive_items(
+        "copy",
+        ["p1", "p2"],
+        "dst_root",
+        target_folder_name="2026",
+        account_email="user@gmail.com",
+        items_hint=[
+            {"id": "p1", "name": "1.NEF", "mimeType": "image/x-nikon-nef", "is_folder": False, "size": 100},
+            {"id": "p2", "name": "2.NEF", "mimeType": "image/x-nikon-nef", "is_folder": False, "size": 200},
+        ],
+    )
+    assert res["ok"] is True and res["queued_transfer"] is True
+    assert done_evt.wait(timeout=3.0)
+    assert len(enqueued) == 1
+    assert enqueued[0]["src_email"] == "user@gmail.com"
+    assert enqueued[0]["dst_email"] == "user@gmail.com"
+    assert enqueued[0]["dst_folder_id"] == "dst_root"
+    assert enqueued[0]["conflict_mode"] == "rename"
+
+    # 3) Async _emit_to_ui returns non-blocking and coalesces snapshots
+    t0 = time.monotonic()
+    bridge._emit_to_ui("upload_jobs", [1])
+    bridge._emit_to_ui("upload_jobs", [2])
+    assert (time.monotonic() - t0) < 0.2
+    assert js_evt.wait(timeout=3.0)
+    bridge._force_quit = True
+    with bridge._ui_cond:
+        bridge._ui_cond.notify_all()
+
+
 
 
 

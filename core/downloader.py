@@ -23,15 +23,17 @@ from core.config import (
     SHORTCUT_MIME,
     SPEED_WORKERS,
     estimate_eta_seconds,
+    format_bytes_vi,
     format_duration_vi,
     format_network_error_vi,
     get_config_dir,
+    get_local_disk_space,
     maybe_enable_ipv4_fallback,
     sanitize_filename,
 )
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import DriveTarget, parse_single_link
-from core.notifier import notify_desktop, trigger_power_action
+from core.notifier import WAKE_LOCK, notify_desktop, trigger_power_action
 from core.public_scraper import (
     extract_filename_from_headers,
     list_public_folder,
@@ -931,6 +933,7 @@ class DownloadManager:
                     self._queue_cond.notify_all()
                     continue
                 self._active_job_id = job_id
+            WAKE_LOCK.acquire(f"dl:{job_id}")
             try:
                 self._process_job(job, retry_only=retry_only)
             except Exception as exc:
@@ -940,10 +943,47 @@ class DownloadManager:
                     self._log("error", f"Lỗi tải {job.title}: {exc}")
                     self._emit_jobs()
             finally:
+                WAKE_LOCK.release(f"dl:{job_id}")
                 with self._queue_cond:
                     if self._active_job_id == job_id:
                         self._active_job_id = None
                     self._queue_cond.notify_all()
+
+    DISK_RESERVE_BYTES = 64 * 1024 * 1024
+
+    def _check_disk_space(self, job: DownloadJob, final_tasks: list[FileTask]) -> Optional[str]:
+        """Return a Vietnamese error string if local destination disk lacks free space for `final_tasks`."""
+        needed_bytes = 0
+        for t in final_tasks:
+            sz = int(t.size or 0)
+            if sz <= 0:
+                continue
+            on_disk = 0
+            if t.local_path is not None:
+                part_p = t.local_path.with_name(t.local_path.name + ".part")
+                if part_p.exists():
+                    try:
+                        on_disk = min(sz, int(part_p.stat().st_size))
+                    except OSError:
+                        on_disk = 0
+            needed_bytes += max(0, sz - on_disk)
+
+        if needed_bytes <= 0:
+            return None
+
+        disk = get_local_disk_space(str(job.dest_root))
+        if not disk.get("ok"):
+            return None
+        free_bytes = int(disk.get("free") or 0)
+        reserve = max(0, int(self.DISK_RESERVE_BYTES or 0))
+        if free_bytes < (needed_bytes + reserve):
+            drive_lbl = f"'{disk['drive']}'" if disk.get("drive") else f"'{job.dest_root}'"
+            return (
+                f"Ổ đĩa {drive_lbl} không đủ dung lượng trống "
+                f"(cần thêm {format_bytes_vi(needed_bytes)}, chỉ còn trống {format_bytes_vi(free_bytes)}). "
+                "Hãy dọn bớt ổ đĩa hoặc đổi thư mục 'Lưu vào' rồi bấm Tiếp tục."
+            )
+        return None
 
     def _is_stopped(self, job: DownloadJob) -> bool:
         return job.cancel_event.is_set() or job.pause_event.is_set()
@@ -1124,6 +1164,16 @@ class DownloadManager:
                 self._log("success", f"Đồng bộ '{job.title}': Đủ {skipped_sync}/{job.total_files} file (không có file mới).")
                 self._emit_jobs()
                 return
+
+        disk_err = self._check_disk_space(job, final_tasks)
+        if disk_err:
+            job.status = "error"
+            job.error_message = disk_err
+            self._log("error", disk_err)
+            if job.notify_on_done:
+                notify_desktop("DriveFlow — Ổ đĩa không đủ chỗ", disk_err)
+            self._emit_jobs()
+            return
 
         job.status = "downloading"
         self._log(

@@ -17,7 +17,7 @@ import requests
 
 from core.config import FOLDER_MIME, estimate_eta_seconds, format_duration_vi, get_config_dir
 from core.drive_auth import DriveAuthManager
-from core.notifier import notify_desktop
+from core.notifier import WAKE_LOCK, notify_desktop
 
 
 @dataclass
@@ -473,6 +473,7 @@ class CrossAccountTransferManager:
                 if not job or job.cancel_event.is_set() or job.pause_event.is_set():
                     continue
                 self._active_job_id = job_id
+            WAKE_LOCK.acquire(f"tr:{job_id}")
             try:
                 self._process_job(job)
             except Exception as exc:
@@ -482,6 +483,7 @@ class CrossAccountTransferManager:
                     self._log("error", f"Lỗi chuyển Drive '{job.title}': {exc}")
                     self._emit_jobs()
             finally:
+                WAKE_LOCK.release(f"tr:{job_id}")
                 with self._queue_cond:
                     if self._active_job_id == job_id:
                         self._active_job_id = None

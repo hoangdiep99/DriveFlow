@@ -6,13 +6,14 @@ import json
 import os
 import platform
 import re
+import shutil
 import socket
 import threading
 from pathlib import Path
 from typing import Any
 
 APP_NAME = "DriveFlow"
-APP_VERSION = "2.7.13"
+APP_VERSION = "2.7.14"
 
 SPEED_WORKERS = {
     "auto": 6,
@@ -124,6 +125,7 @@ def load_settings() -> dict[str, Any]:
         "minimize_to_tray": True,
         "auto_start_minimized": True,
         "auto_resume_on_startup": True,
+        "prevent_sleep_while_active": True,
         "telemetry_enabled": True,
         "auto_shutdown_mode": "off",  # "off" | "sleep" | "shutdown"
         "window_width": 1160,
@@ -256,3 +258,59 @@ def format_network_error_vi(exc: BaseException) -> str:
     if "11001" in low or "getaddrinfo failed" in low or "name resolution" in low:
         return "Không phân giải được tên miền Google Drive (kiểm tra kết nối Internet / DNS)."
     return raw
+
+
+def format_bytes_vi(num_bytes: int | float) -> str:
+    """Format byte size into human-readable B / KB / MB / GB / TB."""
+    val = max(0.0, float(num_bytes or 0))
+    units = ("B", "KB", "MB", "GB", "TB")
+    idx = 0
+    while val >= 1024.0 and idx < len(units) - 1:
+        val /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f"{int(val)} B"
+    if idx >= 3:
+        return f"{val:.2f} {units[idx]}"
+    return f"{val:.1f} {units[idx]}"
+
+
+def get_local_disk_space(path_str: str) -> dict[str, Any]:
+    """Return total/used/free bytes for the filesystem containing `path_str` (walking up if not created yet)."""
+    raw = (path_str or "").strip()
+    target = Path(raw).expanduser() if raw else Path.home()
+    try:
+        probe = target
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        if not probe.exists():
+            probe = Path.home()
+        usage = shutil.disk_usage(str(probe))
+        resolved = probe.resolve()
+        drive_label = resolved.drive or resolved.anchor or str(probe)
+        if platform.system() == "Windows" and drive_label and not drive_label.endswith("\\"):
+            drive_label = drive_label + "\\"
+        total = int(usage.total)
+        used = int(usage.used)
+        free = int(usage.free)
+        pct = round((used / total) * 100.0, 1) if total > 0 else 0.0
+        return {
+            "ok": True,
+            "path": str(target),
+            "drive": drive_label,
+            "total": total,
+            "used": used,
+            "free": free,
+            "percent": min(100.0, max(0.0, pct)),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "path": str(target),
+            "drive": "",
+            "total": 0,
+            "used": 0,
+            "free": 0,
+            "percent": 0.0,
+            "error": str(exc),
+        }

@@ -155,14 +155,25 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+let lastDownloadDoneCount = 0;
+let lastTransferDoneCount = 0;
+let activeDriveQuotaInfo = null;
+let currentLocalDiskSpace = null;
+
 window.onBackendEvent = function (type, payload) {
   if (type === "jobs") {
     renderJobs(payload);
+    const dlDone = (payload || []).filter((j) => j.status === "done").length;
+    if (dlDone > lastDownloadDoneCount) {
+      lastDownloadDoneCount = dlDone;
+      refreshLocalDiskSpace();
+    }
   } else if (type === "upload_jobs") {
     renderUploadJobs(payload);
     const doneNow = (payload || []).filter((j) => j.status === "done").length;
     if (doneNow > lastUploadDoneCount) {
       lastUploadDoneCount = doneNow;
+      refreshGlobalDriveQuota();
       if (!$("tabExplorer").classList.contains("hidden")) {
         refreshExplorerAll();
       } else {
@@ -215,6 +226,7 @@ window.onBackendEvent = function (type, payload) {
         alert(payload.error);
       }
       if (payload.refresh) {
+        refreshGlobalDriveQuota();
         if (expLayoutMode === "dual") {
           refreshDualExplorerAll();
         } else {
@@ -224,6 +236,11 @@ window.onBackendEvent = function (type, payload) {
     }
   } else if (type === "transfer_jobs") {
     renderTransferJobs(payload);
+    const trDone = (payload || []).filter((j) => j.status === "done").length;
+    if (trDone > lastTransferDoneCount) {
+      lastTransferDoneCount = trDone;
+      refreshGlobalDriveQuota();
+    }
   } else if (type === "update_available") {
     showUpdateBanner(payload);
   } else if (type === "update_progress") {
@@ -331,6 +348,110 @@ function renderAuthAccountDropdown() {
   });
 }
 
+function buildMiniQuotaHtml(q) {
+  if (!q) return "";
+  const limit = Number(q.limit || 0);
+  const usage = Number(q.usage || 0);
+  const free = Number(q.free_bytes ?? q.free ?? Math.max(0, limit - usage));
+  if (limit <= 0) {
+    const usedText = usage > 0 ? `${formatBytes(usage)} đã dùng · ` : "";
+    return `<span class="mini-quota-wrap" title="Google Drive không giới hạn dung lượng"><span class="mini-quota-free">${escapeHtml(usedText)}Không giới hạn</span></span>`;
+  }
+  const pct = Math.min(100, Math.max(0, (usage / limit) * 100));
+  const tone = pct >= 90 ? "is-crit" : pct >= 75 ? "is-warn" : "";
+  const tip = `Đã dùng ${formatBytes(usage)} / ${formatBytes(limit)} (${pct.toFixed(1)}%) · Còn trống ${formatBytes(free)}`;
+  return `<span class="mini-quota-wrap" title="${escapeHtml(tip)}"><span class="mini-quota-track"><span class="mini-quota-fill ${tone}" style="width:${pct.toFixed(1)}%"></span></span><span class="mini-quota-free ${tone}">Trống ${escapeHtml(formatBytes(free))}</span></span>`;
+}
+
+function renderDriveQuotaBanner(info) {
+  const banner = $("driveQuotaBanner");
+  if (!banner) return;
+  if (!info) {
+    activeDriveQuotaInfo = null;
+    banner.classList.add("hidden");
+    banner.classList.remove("is-warn", "is-crit");
+    return;
+  }
+  activeDriveQuotaInfo = info;
+  const limit = Number(info.limit || 0);
+  const usage = Number(info.usage || 0);
+  const free = Number(info.free_bytes ?? info.free ?? Math.max(0, limit - usage));
+  const emailLabel = info.email || info.user_name || "";
+  if ($("driveQuotaEmail")) {
+    $("driveQuotaEmail").textContent = emailLabel ? `(${emailLabel})` : "";
+    $("driveQuotaEmail").title = emailLabel;
+  }
+
+  banner.classList.remove("hidden", "is-warn", "is-crit");
+  if (limit > 0) {
+    const pct = Math.min(100, Math.max(0, (usage / limit) * 100));
+    if (pct >= 90) banner.classList.add("is-crit");
+    else if (pct >= 75) banner.classList.add("is-warn");
+    if ($("driveQuotaFill")) $("driveQuotaFill").style.width = `${Math.max(2, pct).toFixed(1)}%`;
+    if ($("driveQuotaUsed")) {
+      $("driveQuotaUsed").textContent = `Đã dùng ${formatBytes(usage)} / ${formatBytes(limit)} (${pct.toFixed(1)}%)`;
+    }
+    if ($("driveQuotaFree")) {
+      $("driveQuotaFree").textContent = pct >= 90
+        ? `⚠️ Còn trống ${formatBytes(free)}`
+        : `Còn trống ${formatBytes(free)}`;
+    }
+  } else {
+    if ($("driveQuotaFill")) $("driveQuotaFill").style.width = "18%";
+    if ($("driveQuotaUsed")) $("driveQuotaUsed").textContent = `Đã dùng ${formatBytes(usage)}`;
+    if ($("driveQuotaFree")) $("driveQuotaFree").textContent = "Không giới hạn";
+  }
+}
+
+async function refreshGlobalDriveQuota() {
+  if (!window.pywebview?.api?.explorer_quota) return;
+  try {
+    const qRes = await window.pywebview.api.explorer_quota();
+    if (qRes && qRes.ok && qRes.info) {
+      const info = qRes.info;
+      expFreeBytesText = info.limit > 0 ? `Trống ${formatBytes(info.free_bytes || 0)}` : "Không giới hạn";
+      renderDriveQuotaBanner(info);
+      updateExplorerQuotaText();
+    }
+  } catch (_) {}
+}
+
+function renderLocalDiskSpace(disk) {
+  const bar = $("localDiskBar");
+  if (!bar) return;
+  if (!disk || !disk.ok || !(disk.total > 0)) {
+    currentLocalDiskSpace = null;
+    bar.classList.add("hidden");
+    return;
+  }
+  currentLocalDiskSpace = disk;
+  const total = Number(disk.total || 0);
+  const used = Number(disk.used || 0);
+  const free = Number(disk.free || 0);
+  const pct = Math.min(100, Math.max(0, (used / total) * 100));
+  const lowCrit = free < 8 * 1024 ** 3 || pct >= 93;
+  const lowWarn = !lowCrit && (free < 25 * 1024 ** 3 || pct >= 84);
+  bar.classList.remove("hidden", "is-warn", "is-crit");
+  if (lowCrit) bar.classList.add("is-crit");
+  else if (lowWarn) bar.classList.add("is-warn");
+
+  const drv = disk.drive ? `Ổ ${disk.drive}` : "Ổ đĩa lưu";
+  if ($("localDiskLabel")) $("localDiskLabel").textContent = `💾 ${drv}`;
+  if ($("localDiskFill")) $("localDiskFill").style.width = `${Math.max(2, pct).toFixed(1)}%`;
+  if ($("localDiskFree")) {
+    $("localDiskFree").textContent = `${lowCrit ? "⚠️ " : ""}Còn trống ${formatBytes(free)} / ${formatBytes(total)}`;
+  }
+  bar.title = `${drv} — Đã dùng ${formatBytes(used)} / ${formatBytes(total)} (${pct.toFixed(1)}%) · Còn trống ${formatBytes(free)}`;
+}
+
+async function refreshLocalDiskSpace(path = "") {
+  if (!window.pywebview?.api?.get_disk_space) return;
+  try {
+    const d = await window.pywebview.api.get_disk_space(path || currentSettings.download_dir || "");
+    if (d && d.ok) renderLocalDiskSpace(d);
+  } catch (_) {}
+}
+
 function renderAuthStatus(auth) {
   const dot = $("authDot");
   const text = $("authStatusText");
@@ -351,6 +472,7 @@ function renderAuthStatus(auth) {
     connectBtn.classList.add("hidden");
     disconnectBtn.classList.remove("hidden");
     oauthDesc.textContent = `Đang đăng nhập Google Drive${auth.email ? ` (${auth.email})` : ""}. Tải được cả file riêng tư và thư mục lớn không giới hạn.`;
+    refreshGlobalDriveQuota();
   } else {
     dot.classList.remove("connected");
     text.textContent = "Chế độ Link công khai";
@@ -358,6 +480,7 @@ function renderAuthStatus(auth) {
     disconnectBtn.classList.add("hidden");
     oauthDesc.textContent =
       "Kết nối tài khoản Google Drive để tải file riêng tư, thư mục lớn không giới hạn 50 file và không bị sót file.";
+    renderDriveQuotaBanner(null);
   }
 
   if (auth.has_credentials !== undefined) {
@@ -921,6 +1044,19 @@ function renderPreviewModal() {
       ? "Sẵn sàng tải toàn bộ. Bạn có thể bỏ chọn bớt định dạng hoặc file không cần trước khi bấm Bắt đầu tải."
       : `Đang chọn ${selectedFiles.length.toLocaleString("vi-VN")}/${allFiles.length.toLocaleString("vi-VN")} file (${formatBytes(selBytes)}).`;
 
+  const diskInfo = (previewData && previewData.disk_space) || currentLocalDiskSpace;
+  const warnEl = $("previewDiskWarn");
+  if (warnEl) {
+    const reserve = 64 * 1024 * 1024;
+    if (diskInfo && diskInfo.ok && selBytes > 0 && selBytes + reserve > Number(diskInfo.free || 0)) {
+      const drv = diskInfo.drive ? `'${diskInfo.drive}'` : "lưu trữ";
+      warnEl.textContent = `⚠️ Cảnh báo đầy ổ đĩa: Ổ đĩa ${drv} chỉ còn trống ${formatBytes(diskInfo.free || 0)} nhưng mục đã chọn cần ${formatBytes(selBytes)}. Hãy dọn bớt ổ đĩa, bỏ chọn bớt file hoặc đổi thư mục 'Lưu vào' trước khi tải!`;
+      warnEl.classList.remove("hidden");
+    } else {
+      warnEl.classList.add("hidden");
+    }
+  }
+
   const dlBtn = $("previewDownloadBtn");
   dlBtn.disabled = selectedFiles.length === 0;
   dlBtn.textContent =
@@ -1065,6 +1201,7 @@ async function init() {
     currentSettings.reserve_bandwidth_pct !== undefined ? currentSettings.reserve_bandwidth_pct : 20;
   $("autostartCheck").checked = currentSettings.auto_start_minimized !== false;
   $("autoResumeCheck").checked = currentSettings.auto_resume_on_startup !== false;
+  if ($("preventSleepCheck")) $("preventSleepCheck").checked = currentSettings.prevent_sleep_while_active !== false;
   $("minimizeTrayCheck").checked = currentSettings.minimize_to_tray !== false;
   $("exportDocsCheck").checked = currentSettings.export_google_docs !== false;
   $("verifyMd5Check").checked = currentSettings.verify_md5 !== false;
@@ -1082,6 +1219,13 @@ async function init() {
       ? state.auth.email || "__connected__"
       : "";
   renderAuthStatus(state.auth);
+  if (state.disk_space && state.disk_space.ok) {
+    renderLocalDiskSpace(state.disk_space);
+  } else {
+    refreshLocalDiskSpace();
+  }
+  lastDownloadDoneCount = (state.jobs || []).filter((j) => j.status === "done").length;
+  lastTransferDoneCount = (state.transfer_jobs || []).filter((j) => j.status === "done").length;
   renderJobs(state.jobs || []);
   renderUploadJobs(state.upload_jobs || []);
   renderTransferJobs(state.transfer_jobs || []);
@@ -1158,6 +1302,8 @@ $("chooseDirBtn").addEventListener("click", async () => {
     currentSettings.download_dir = res.path;
     currentSettings.recent_dirs = res.recent_dirs;
     renderRecentDirs(res.recent_dirs, res.path);
+    if (res.disk_space) renderLocalDiskSpace(res.disk_space);
+    else refreshLocalDiskSpace(res.path);
   }
 });
 
@@ -1167,7 +1313,17 @@ $("recentDirsSelect").addEventListener("change", async (e) => {
   if (res && res.ok) {
     currentSettings.download_dir = res.path;
     currentSettings.recent_dirs = res.recent_dirs;
+    if (res.disk_space) renderLocalDiskSpace(res.disk_space);
+    else refreshLocalDiskSpace(res.path);
   }
+});
+
+$("driveQuotaRefreshBtn")?.addEventListener("click", () => {
+  refreshGlobalDriveQuota();
+});
+
+$("driveQuotaCleanBtn")?.addEventListener("click", () => {
+  switchTab("cleaner", true);
 });
 
 $("autoShutdownSelect").addEventListener("change", async (e) => {
@@ -1313,6 +1469,7 @@ $("saveSettingsBtn").addEventListener("click", async () => {
   currentSettings.reserve_bandwidth_pct = Number($("reservePctInput").value || 20);
   currentSettings.auto_start_minimized = $("autostartCheck").checked;
   currentSettings.auto_resume_on_startup = $("autoResumeCheck").checked;
+  if ($("preventSleepCheck")) currentSettings.prevent_sleep_while_active = $("preventSleepCheck").checked;
   currentSettings.minimize_to_tray = $("minimizeTrayCheck").checked;
   currentSettings.export_google_docs = $("exportDocsCheck").checked;
   currentSettings.verify_md5 = $("verifyMd5Check").checked;
@@ -1344,13 +1501,15 @@ async function initExplorerTreeAndQuota() {
       expStack[0].name = treeRootName;
       renderBreadcrumbs();
     }
-    const freeStr = info.free_bytes ? `${(info.free_bytes / (1024 ** 3)).toFixed(2)} GB trống` : "Không giới hạn";
+    const freeStr = info.limit > 0 ? `Trống ${formatBytes(info.free_bytes || 0)}` : "Không giới hạn";
     expFreeBytesText = freeStr;
+    renderDriveQuotaBanner(info);
     updateExplorerQuotaText();
   } else {
     treeRootName = "Drive của tôi";
     treeChildrenMap = {};
     expFreeBytesText = "";
+    renderDriveQuotaBanner(null);
     $("expQuotaText").textContent = "Chưa kết nối Google Drive";
     $("explorerTree").innerHTML = `<div class="tree-loading">Kết nối Google Drive để xem cây thư mục.</div>`;
     return;
@@ -1613,6 +1772,11 @@ function updateExplorerQuotaText() {
     }
     const sizeNote = selBytes > 0 ? ` (${formatBytes(selBytes)})` : "";
     parts.push(`Đã chọn ${expSelectedIds.size} mục${sizeNote}`);
+  }
+  const textPrefix = parts.map((p) => escapeHtml(p)).join(" · ");
+  if (activeDriveQuotaInfo) {
+    el.innerHTML = `${textPrefix} · ${buildMiniQuotaHtml(activeDriveQuotaInfo)}`;
+    return;
   }
   if (expFreeBytesText) {
     parts.push(expFreeBytesText);
@@ -4375,14 +4539,7 @@ async function loadDualPane(side) {
   const q = quotaRes && quotaRes.ok ? (quotaRes.info || quotaRes.quota) : null;
   st.quotaInfo = q || null;
   if (q && $(dom.quota)) {
-    const freeBytes = Number(q.free_bytes ?? q.free ?? 0);
-    const limitBytes = Number(q.limit || 0);
-    $(dom.quota).textContent =
-      freeBytes > 0
-        ? `Trống ${formatBytes(freeBytes)}`
-        : limitBytes === 0 && Number(q.usage || 0) > 0
-          ? `${formatBytes(q.usage)} (Không giới hạn)`
-          : `${formatBytes(q.usage || 0)} đã dùng`;
+    $(dom.quota).innerHTML = buildMiniQuotaHtml(q);
   }
 
   if (listRes && listRes.ok && listRes.data) {

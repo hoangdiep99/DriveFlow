@@ -28,7 +28,7 @@ from core.config import (
 )
 from core.downloader import BandwidthLimiter, compute_file_md5
 from core.drive_auth import DriveAuthManager
-from core.notifier import notify_desktop
+from core.notifier import WAKE_LOCK, notify_desktop
 
 
 VIRTUAL_SHARED = "__shared__"
@@ -1059,6 +1059,7 @@ class UploadManager:
                 if not job or job.cancel_event.is_set() or job.pause_event.is_set():
                     continue
                 self._active_job_id = job_id
+            WAKE_LOCK.acquire(f"up:{job_id}")
             try:
                 self._process_job(job)
             except Exception as exc:
@@ -1068,6 +1069,7 @@ class UploadManager:
                     self._log("error", f"Lỗi tải lên '{job.title}': {exc}")
                     self._emit_jobs()
             finally:
+                WAKE_LOCK.release(f"up:{job_id}")
                 with self._queue_cond:
                     if self._active_job_id == job_id:
                         self._active_job_id = None

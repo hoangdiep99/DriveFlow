@@ -21,7 +21,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>DriveFlow</h1>
-            <span class="version-badge" id="versionBadge">v2.7.13</span>
+            <span class="version-badge" id="versionBadge">v2.7.14</span>
           </div>
         </div>
       </div>
@@ -73,6 +73,25 @@
       </div>
     </div>
 
+    <!-- Google Drive Storage Notification Bar -->
+    <div class="drive-quota-banner hidden" id="driveQuotaBanner">
+      <div class="dqb-left">
+        <span class="dqb-title">☁ Dung lượng Drive</span>
+        <span class="dqb-email" id="driveQuotaEmail"></span>
+      </div>
+      <div class="dqb-meter">
+        <div class="dqb-track">
+          <div class="dqb-fill" id="driveQuotaFill" style="width:0%"></div>
+        </div>
+      </div>
+      <div class="dqb-right">
+        <span class="dqb-used" id="driveQuotaUsed">Đã dùng —</span>
+        <span class="dqb-free" id="driveQuotaFree">Còn trống —</span>
+        <button class="btn-mini dqb-btn" id="driveQuotaCleanBtn" title="Mở Dọn dẹp &amp; Dung lượng Google Drive">🧹 Dọn</button>
+        <button class="btn-mini dqb-btn" id="driveQuotaRefreshBtn" title="Làm mới dung lượng Google Drive">↻</button>
+      </div>
+    </div>
+
     <!-- Mode Tabs -->
     <nav class="mode-tabs">
       <button class="mode-tab active" data-tab="download">↓ Tải xuống từ Drive</button>
@@ -109,6 +128,11 @@
             </svg>
             <select id="recentDirsSelect" class="path-select" title="Chọn nhanh thư mục đã lưu"></select>
             <button class="btn-mini" id="chooseDirBtn">Chọn...</button>
+          </div>
+          <div class="local-disk-bar hidden" id="localDiskBar">
+            <span class="ldb-label" id="localDiskLabel">💾 Ổ đĩa</span>
+            <div class="ldb-track"><div class="ldb-fill" id="localDiskFill" style="width:0%"></div></div>
+            <span class="ldb-free" id="localDiskFree">Còn trống —</span>
           </div>
         </div>
 
@@ -393,7 +417,7 @@
 
     <!-- Footer -->
     <footer class="footer" id="footerText">
-      DriveFlow v2.7.13 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
+      DriveFlow v2.7.14 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
     </footer>
   </div>
 
@@ -406,6 +430,7 @@
       </div>
       <div class="modal-body">
         <div class="preview-stats-grid hidden" id="previewStatsGrid"></div>
+        <div class="preview-disk-warn hidden" id="previewDiskWarn"></div>
         <div class="preview-summary" id="previewSummary">Đang quét cấu trúc Google Drive...</div>
         <div class="preview-tools-row hidden" id="previewToolsRow">
           <input type="text" id="previewSearchInput" class="text-input preview-search" placeholder="Tìm tên file hoặc thư mục con..." />
@@ -512,6 +537,10 @@
           <label class="checkbox-label">
             <input type="checkbox" id="autoResumeCheck" checked />
             <span>Tự động tiếp tục tải xuống / tải lên các mục đang dở khi mở lại app</span>
+          </label>
+          <label class="checkbox-label" title="Ngăn Windows / macOS tự chuyển sang chế độ Sleep khi đang tải file lớn hoặc chạy qua đêm">
+            <input type="checkbox" id="preventSleepCheck" checked />
+            <span>Giữ máy không tự ngủ (Sleep) khi đang tải xuống / tải lên / chuyển Drive</span>
           </label>
           <label class="checkbox-label">
             <input type="checkbox" id="minimizeTrayCheck" checked />

@@ -2936,6 +2936,204 @@ body {
   color: #fcd34d;
 }
 
+/* Google Drive Storage Notification Bar & Local Disk Bar */
+.drive-quota-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 14px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(15, 23, 42, 0.92) 0%, rgba(30, 41, 59, 0.78) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+.drive-quota-banner.is-warn {
+  border-color: rgba(251, 191, 36, 0.48);
+  background: linear-gradient(90deg, rgba(45, 29, 10, 0.75) 0%, rgba(30, 41, 59, 0.82) 100%);
+}
+.drive-quota-banner.is-crit {
+  border-color: rgba(248, 113, 113, 0.58);
+  background: linear-gradient(90deg, rgba(59, 15, 24, 0.8) 0%, rgba(30, 41, 59, 0.85) 100%);
+}
+.dqb-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.dqb-title {
+  font-weight: 700;
+  color: #e0f2fe;
+}
+.dqb-email {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dqb-meter {
+  flex: 1 1 160px;
+  max-width: 340px;
+  min-width: 90px;
+}
+.dqb-track {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+.dqb-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #6366f1);
+  transition: width 0.35s ease;
+}
+.drive-quota-banner.is-warn .dqb-fill {
+  background: linear-gradient(90deg, #f59e0b, #fbbf24);
+}
+.drive-quota-banner.is-crit .dqb-fill {
+  background: linear-gradient(90deg, #ef4444, #f87171);
+}
+.dqb-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.dqb-used {
+  color: #cbd5e1;
+  font-size: 12px;
+}
+.dqb-free {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 12px;
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+.drive-quota-banner.is-warn .dqb-free {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.42);
+}
+.drive-quota-banner.is-crit .dqb-free {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+  border-color: rgba(248, 113, 113, 0.5);
+}
+.dqb-btn {
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+.mini-quota-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.mini-quota-track {
+  width: 58px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.11);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.mini-quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #6366f1);
+}
+.mini-quota-fill.is-warn {
+  background: linear-gradient(90deg, #f59e0b, #fbbf24);
+}
+.mini-quota-fill.is-crit {
+  background: linear-gradient(90deg, #ef4444, #f87171);
+}
+.mini-quota-free {
+  color: #6ee7b7;
+  font-weight: 600;
+}
+.mini-quota-free.is-warn {
+  color: #fcd34d;
+}
+.mini-quota-free.is-crit {
+  color: #fca5a5;
+}
+
+.local-disk-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  font-size: 11.5px;
+}
+.local-disk-bar.is-warn {
+  border-color: rgba(251, 191, 36, 0.42);
+}
+.local-disk-bar.is-crit {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(69, 10, 10, 0.35);
+}
+.ldb-label {
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ldb-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  min-width: 50px;
+}
+.ldb-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #818cf8);
+  transition: width 0.3s ease;
+}
+.local-disk-bar.is-warn .ldb-fill {
+  background: linear-gradient(90deg, #f59e0b, #fbbf24);
+}
+.local-disk-bar.is-crit .ldb-fill {
+  background: linear-gradient(90deg, #ef4444, #f87171);
+}
+.ldb-free {
+  font-weight: 700;
+  color: #7dd3fc;
+  white-space: nowrap;
+}
+.local-disk-bar.is-warn .ldb-free {
+  color: #fde68a;
+}
+.local-disk-bar.is-crit .ldb-free {
+  color: #fecaca;
+}
+
+.preview-disk-warn {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(127, 29, 29, 0.38);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  color: #fecaca;
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
 .hidden {
   display: none !important;
 }

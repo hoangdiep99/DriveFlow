@@ -23,11 +23,11 @@ from webview.dom import DOMEventHandler
 
 from core.autostart import is_autostart_enabled, set_autostart
 from core.cleaner import DriveCleaner
-from core.config import APP_NAME, APP_VERSION, load_settings, save_settings
+from core.config import APP_NAME, APP_VERSION, get_local_disk_space, load_settings, save_settings
 from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
-from core.notifier import notify_desktop, trigger_power_action
+from core.notifier import WAKE_LOCK, notify_desktop, trigger_power_action
 from core.telemetry import is_telemetry_enabled, set_telemetry_enabled, track_event
 from core.transfer import CrossAccountTransferManager
 from core.updater import (
@@ -63,6 +63,7 @@ class AppBridge:
         self._save_lock = threading.Lock()
         if getattr(sys, "frozen", False) and platform.system() == "Windows":
             self._settings["auto_start_minimized"] = is_autostart_enabled()
+        WAKE_LOCK.set_enabled(bool(self._settings.get("prevent_sleep_while_active", True)))
         self._manager = DownloadManager(
             auth=self._auth,
             on_event=self._emit_to_ui,
@@ -206,12 +207,17 @@ class AppBridge:
             "version": APP_VERSION,
             "settings": self._settings,
             "auth": self._auth_payload(),
+            "disk_space": get_local_disk_space(self._settings.get("download_dir", "")),
             "jobs": self._manager.get_all_jobs(),
             "upload_jobs": self._uploader.get_all_jobs(),
             "transfer_jobs": self._transfer.get_all_jobs(),
             "logs": self._manager.get_recent_logs(),
             "login_guide_url": guide_file.as_uri() if guide_file.exists() else "",
         }
+
+    def get_disk_space(self, path: str = "") -> dict[str, Any]:
+        target = (path or "").strip() or (self._settings.get("download_dir") or "")
+        return get_local_disk_space(target)
 
     def read_clipboard(self) -> str:
         try:
@@ -236,7 +242,7 @@ class AppBridge:
             self._settings["download_dir"] = chosen
             recents = self._push_recent_dir(chosen)
             save_settings(self._settings)
-            return {"ok": True, "path": chosen, "recent_dirs": recents}
+            return {"ok": True, "path": chosen, "recent_dirs": recents, "disk_space": get_local_disk_space(chosen)}
         return {"ok": False}
 
     def select_recent_dir(self, path: str) -> dict[str, Any]:
@@ -245,7 +251,7 @@ class AppBridge:
         self._settings["download_dir"] = path
         recents = self._push_recent_dir(path)
         save_settings(self._settings)
-        return {"ok": True, "path": path, "recent_dirs": recents}
+        return {"ok": True, "path": path, "recent_dirs": recents, "disk_space": get_local_disk_space(path)}
 
     def set_speed_mode(self, mode: str) -> None:
         if mode in ("auto", "standard", "fast", "max", "custom"):
@@ -333,6 +339,7 @@ class AppBridge:
             speed_mode=self._settings.get("speed_mode", "auto"),
         )
         set_autostart(bool(self._settings.get("auto_start_minimized", False)))
+        WAKE_LOCK.set_enabled(bool(self._settings.get("prevent_sleep_while_active", True)))
         if "telemetry_enabled" in new_settings:
             set_telemetry_enabled(bool(self._settings.get("telemetry_enabled", True)))
         return {"ok": True}
@@ -455,6 +462,7 @@ class AppBridge:
                     "extensions": merged_ext,
                     "ext_bytes": merged_ext_bytes,
                     "files": merged_files,
+                    "disk_space": get_local_disk_space(dest),
                 },
             }
         except Exception as exc:
@@ -1477,6 +1485,7 @@ def main() -> None:
                 bridge._tray.stop()
             except Exception:
                 pass
+        WAKE_LOCK.shutdown()
         bridge._close_instance_socket()
         return True
 

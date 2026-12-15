@@ -2829,6 +2829,122 @@ def test_driveflow_telemetry_opt_out_validation_and_mock_http(tmp_path: Path):
         srv.server_close()
 
 
+def test_download_disk_space_precheck_and_part_resume(tmp_path: Path, monkeypatch):
+    import shutil
+    from collections import namedtuple
+    from core import config as cfg_mod
+    from core.downloader import DownloadJob, DownloadManager, FileTask
+    from core.drive_auth import DriveAuthManager
+    from core.drive_parser import DriveTarget
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+
+    # 1) get_local_disk_space walks up non-existent subfolders cleanly
+    nested_missing = tmp_path / "NewAlbum" / "2026" / "RAW"
+    info = cfg_mod.get_local_disk_space(str(nested_missing))
+    assert info["ok"] is True and info["total"] > 0 and info["free"] >= 0
+
+    mgr = DownloadManager(
+        auth=DriveAuthManager(),
+        on_event=lambda *_: None,
+        get_api_key=lambda: "",
+        history_path=tmp_path / "dl_disk.json",
+    )
+    mgr.DISK_RESERVE_BYTES = 10 * 1024 * 1024  # 10 MB reserve for test
+
+    # 2) Fresh download demanding 100 MB fails before downloading when free is only 50 MB
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(500 * 1024 * 1024, 450 * 1024 * 1024, 50 * 1024 * 1024))
+    t_big = FileTask(
+        file_id="raw_big",
+        name="BIG_RAW.rar",
+        mime_type="application/octet-stream",
+        size=100 * 1024 * 1024,
+        local_dir=tmp_path,
+        relative_path="BIG_RAW.rar",
+        local_path=tmp_path / "BIG_RAW.rar",
+    )
+    job = DownloadJob(
+        job_id="dl_full",
+        target=DriveTarget(original_url="https://drive.google.com/file/d/raw_big", item_id="raw_big", kind_hint="file"),
+        dest_root=str(tmp_path),
+        notify_on_done=False,
+    )
+    monkeypatch.setattr(mgr, "_token_for", lambda _e="": "")
+    monkeypatch.setattr(mgr, "_scan_via_public", lambda _j: [t_big])
+    mgr._process_job(job)
+    assert job.status == "error"
+    assert "không đủ dung lượng trống" in job.error_message
+
+    # 3) If .part already holds 75 MB on disk, remaining needed is only 25 MB (+10 MB reserve <= 50 MB free) -> allowed!
+    part_file = tmp_path / "BIG_RAW.rar.part"
+    part_file.write_bytes(b"\0")
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda self, *a, **kw: type("St", (), {"st_size": 75 * 1024 * 1024, "st_mode": 0o100644})()
+        if self.name == "BIG_RAW.rar.part"
+        else os.stat(self),
+    )
+    t_big.local_path = tmp_path / "BIG_RAW.rar"
+    assert mgr._check_disk_space(job, [t_big]) is None
+
+
+def test_system_wake_lock_multi_token_and_single_worker_thread():
+    import threading
+    import time
+    from core.notifier import SystemWakeLock
+
+    transitions = []
+    cond = threading.Condition()
+
+    def fake_os_hook(should_hold: bool) -> None:
+        with cond:
+            transitions.append((should_hold, threading.get_ident()))
+            cond.notify_all()
+
+    def wait_for_holding(expected: bool, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if wl.is_holding() == expected:
+                return True
+            time.sleep(0.02)
+        return wl.is_holding() == expected
+
+    wl = SystemWakeLock(os_hook=fake_os_hook)
+    try:
+        assert wl.is_holding() is False
+        wl.acquire("dl:job1")
+        wl.acquire("up:job2")
+        assert wait_for_holding(True)
+        assert wl.active_count() == 2
+
+        # Releasing one token keeps wake lock held until all active transfers finish
+        wl.release("dl:job1")
+        time.sleep(0.05)
+        assert wl.is_holding() is True
+
+        # Disabling setting releases OS wake lock immediately even while a job runs
+        wl.set_enabled(False)
+        assert wait_for_holding(False)
+
+        # Re-enabling setting re-acquires while job2 is still active
+        wl.set_enabled(True)
+        assert wait_for_holding(True)
+
+        # Releasing final token releases OS wake lock
+        wl.release("up:job2")
+        assert wait_for_holding(False)
+
+        # Every hold & release happened on the exact same dedicated OS thread (required by Win32 SetThreadExecutionState)
+        assert len(transitions) >= 4
+        tids = {tid for _, tid in transitions}
+        assert len(tids) == 1
+        assert transitions[-1][0] is False
+    finally:
+        wl.shutdown()
+
+
+
 
 
 

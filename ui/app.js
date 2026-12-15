@@ -1069,6 +1069,7 @@ async function init() {
   $("exportDocsCheck").checked = currentSettings.export_google_docs !== false;
   $("verifyMd5Check").checked = currentSettings.verify_md5 !== false;
   $("notifyDoneCheck").checked = currentSettings.notify_on_done !== false;
+  if ($("telemetryCheck")) $("telemetryCheck").checked = currentSettings.telemetry_enabled !== false;
 
   if (Array.isArray(state.logs)) {
     logs = state.logs;
@@ -1316,6 +1317,7 @@ $("saveSettingsBtn").addEventListener("click", async () => {
   currentSettings.export_google_docs = $("exportDocsCheck").checked;
   currentSettings.verify_md5 = $("verifyMd5Check").checked;
   currentSettings.notify_on_done = $("notifyDoneCheck").checked;
+  if ($("telemetryCheck")) currentSettings.telemetry_enabled = $("telemetryCheck").checked;
   await window.pywebview.api.save_user_settings(currentSettings);
   closeModal();
 });

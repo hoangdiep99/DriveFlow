@@ -28,6 +28,7 @@ from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
 from core.notifier import notify_desktop, trigger_power_action
+from core.telemetry import is_telemetry_enabled, set_telemetry_enabled, track_event
 from core.transfer import CrossAccountTransferManager
 from core.updater import (
     check_for_updates,
@@ -199,6 +200,7 @@ class AppBridge:
 
     def get_initial_state(self) -> dict[str, Any]:
         guide_file = self._project_root / "assets" / "huong_dan_dang_nhap.png"
+        self._settings["telemetry_enabled"] = is_telemetry_enabled()
         return {
             "app_name": APP_NAME,
             "version": APP_VERSION,
@@ -331,6 +333,8 @@ class AppBridge:
             speed_mode=self._settings.get("speed_mode", "auto"),
         )
         set_autostart(bool(self._settings.get("auto_start_minimized", False)))
+        if "telemetry_enabled" in new_settings:
+            set_telemetry_enabled(bool(self._settings.get("telemetry_enabled", True)))
         return {"ok": True}
 
     def export_logs(self) -> dict[str, Any]:
@@ -1552,6 +1556,16 @@ def main() -> None:
                     pass
 
         threading.Thread(target=_auto_resume_once, daemon=True).start()
+
+        def _bg_telemetry_once() -> None:
+            time.sleep(2.8)
+            if not bridge._force_quit:
+                try:
+                    track_event("app_open", app_version=APP_VERSION)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_bg_telemetry_once, daemon=True).start()
 
     def on_shown() -> None:
         bridge.check_updates_quiet()

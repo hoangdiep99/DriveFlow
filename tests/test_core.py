@@ -2768,6 +2768,68 @@ def test_same_drive_copy_paste_routes_to_transfer_and_async_ui(tmp_path: Path):
         bridge._ui_cond.notify_all()
 
 
+def test_driveflow_telemetry_opt_out_validation_and_mock_http(tmp_path: Path):
+    import json as py_json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from core import telemetry
+
+    cfg_path = tmp_path / "telemetry_config.json"
+    received = []
+    got_post = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = py_json.loads(self.rfile.read(ln).decode("utf-8"))
+            received.append((self.path, body))
+            got_post.set()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    ep = f"http://127.0.0.1:{srv.server_address[1]}/api/track"
+
+    try:
+        # 1) Invalid event is blocked immediately
+        assert telemetry.track_event("invalid_event", endpoint_override=ep, config_path=cfg_path) is False
+        assert len(received) == 0
+
+        # 2) Disabled opt-out blocks sending
+        telemetry.set_telemetry_enabled(False, config_path=cfg_path)
+        assert telemetry.is_telemetry_enabled(config_path=cfg_path) is False
+        assert telemetry.track_event("app_open", app_version="2.7.13", endpoint_override=ep, config_path=cfg_path) is False
+        assert len(received) == 0
+
+        # 3) Enabled sends app_open asynchronously with app_name="DriveFlow" & 16-hex SHA-256 device_id
+        telemetry.set_telemetry_enabled(True, config_path=cfg_path)
+        assert telemetry.is_telemetry_enabled(config_path=cfg_path) is True
+        assert telemetry.track_event("app_open", app_version="2.7.13", endpoint_override=ep, config_path=cfg_path) is True
+        assert got_post.wait(timeout=3.0)
+        assert len(received) == 1
+        path_hit, payload = received[0]
+        assert path_hit == "/api/track"
+        assert payload["app_name"] == "DriveFlow"
+        assert payload["event"] == "app_open"
+        assert payload["version"] == "2.7.13"
+        assert len(payload["device_id"]) == 16
+        assert isinstance(payload["device_name"], str)
+        # Same raw seed produces deterministic salted hash different from other apps
+        h1 = telemetry.get_anonymous_device_id(raw_id_override="seed-123", config_path=cfg_path)
+        h2 = telemetry.get_anonymous_device_id(raw_id_override="seed-123", config_path=cfg_path)
+        assert h1 == h2 and len(h1) == 16
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 

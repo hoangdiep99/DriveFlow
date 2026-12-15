@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "DriveFlow"
-APP_VERSION = "2.7.12"
+APP_VERSION = "2.7.13"
 
 SPEED_WORKERS = {
     "auto": 6,
@@ -124,6 +124,7 @@ def load_settings() -> dict[str, Any]:
         "minimize_to_tray": True,
         "auto_start_minimized": True,
         "auto_resume_on_startup": True,
+        "telemetry_enabled": True,
         "auto_shutdown_mode": "off",  # "off" | "sleep" | "shutdown"
         "window_width": 1160,
         "window_height": 800,

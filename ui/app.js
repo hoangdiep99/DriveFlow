@@ -2371,6 +2371,8 @@ async function pasteHere() {
       level: "info",
       message: `Đã dán ${osRes.count} mục từ máy tính để tải lên '${cur.name}'.`,
     });
+  } else if (osRes && osRes.error) {
+    alert(osRes.error);
   }
 }
 

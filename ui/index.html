@@ -21,7 +21,7 @@
         <div class="brand-text">
           <div class="brand-title-row">
             <h1>DriveFlow</h1>
-            <span class="version-badge" id="versionBadge">v2.7.14</span>
+            <span class="version-badge" id="versionBadge">v2.7.15</span>
           </div>
         </div>
       </div>
@@ -65,7 +65,11 @@
 
     <!-- Update Available Banner -->
     <div class="update-banner hidden" id="updateBanner">
-      <span id="updateBannerText">✨ Đã có phiên bản DriveFlow mới!</span>
+      <div class="update-banner-main">
+        <span class="update-banner-dot"></span>
+        <span class="update-banner-badge">BẢN MỚI</span>
+        <span id="updateBannerText">✨ Đã có phiên bản DriveFlow mới!</span>
+      </div>
       <div class="update-banner-actions">
         <button class="btn-primary btn-sm" id="updateDownloadBtn">Tải bản mới</button>
         <button class="btn-mini" id="updateWebBtn">Trang tải</button>
@@ -417,7 +421,7 @@
 
     <!-- Footer -->
     <footer class="footer" id="footerText">
-      DriveFlow v2.7.14 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
+      DriveFlow v2.7.15 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
     </footer>
   </div>
 
@@ -614,6 +618,43 @@
           <button class="btn-secondary" id="upConflictKeepBtn" title="Tải lên thành file mới nằm cạnh file cũ">📄 Giữ cả hai</button>
           <button class="btn-warn" id="upConflictOverwriteBtn" title="Thay nội dung file cũ trên Drive (giữ nguyên link share)">↻ Ghi đè</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Update Available Modal -->
+  <div class="modal-backdrop hidden" id="updateModal">
+    <div class="modal modal-update">
+      <div class="update-modal-hero">
+        <button class="icon-close update-modal-close" id="updateModalCloseBtn">×</button>
+        <div class="update-modal-gift">🎁</div>
+        <h3>Có phiên bản DriveFlow mới!</h3>
+        <p class="update-modal-sub">Cập nhật ngay để nhận những cải tiến mới nhất</p>
+      </div>
+      <div class="modal-body">
+        <div class="update-modal-versions">
+          <div class="update-ver-chip old">
+            <span class="update-ver-label">Đang dùng</span>
+            <span class="update-ver-value" id="updateModalOldVer">v—</span>
+          </div>
+          <span class="update-ver-arrow">→</span>
+          <div class="update-ver-chip new">
+            <span class="update-ver-label">Phiên bản mới</span>
+            <span class="update-ver-value" id="updateModalNewVer">v—</span>
+          </div>
+        </div>
+        <div class="update-modal-notes hidden" id="updateModalNotes"></div>
+        <div class="update-modal-progress hidden" id="updateModalProgress">
+          <div class="update-progress-text" id="updateModalProgressText">Đang chuẩn bị tải...</div>
+          <div class="update-progress-track">
+            <div class="update-progress-fill" id="updateModalProgressFill" style="width:0%"></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer update-modal-footer">
+        <button class="btn-secondary" id="updateModalLaterBtn">Để sau</button>
+        <button class="btn-secondary" id="updateModalWebBtn">🌐 Trang tải</button>
+        <button class="btn-update-cta" id="updateModalDownloadBtn">⚡ Cập nhật ngay</button>
       </div>
     </div>
   </div>

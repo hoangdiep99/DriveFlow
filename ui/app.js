@@ -73,6 +73,7 @@ let expTreeLoaded = false;
 let isExpTrashView = false;
 let pendingUpdateInfo = null;
 let dismissedUpdateTag = "";
+let lastAutoOpenedUpdateTag = "";
 let lastFocusUpdateCheck = 0;
 let treeChildrenMap = {};
 let treeExpanded = new Set(["root"]);
@@ -258,13 +259,86 @@ window.onBackendEvent = function (type, payload) {
 
 function showUpdateBanner(info, force = false) {
   if (!info || !info.has_update) return;
-  if (!force && info.tag && dismissedUpdateTag === info.tag) return;
+  const isNewTag = !info.tag || dismissedUpdateTag !== info.tag;
+  if (!force && !isNewTag) return;
   pendingUpdateInfo = info;
   const dlBtn = $("updateDownloadBtn");
   dlBtn.disabled = false;
   dlBtn.textContent = info.can_auto_install ? "⚡ Cập nhật ngay" : "Tải bản mới";
   $("updateBannerText").textContent = `✨ Đã có bản mới DriveFlow v${info.latest_version} (hiện tại v${info.current_version})`;
   $("updateBanner").classList.remove("hidden");
+  // Tự mở modal thông báo nổi bật 1 lần cho mỗi phiên bản mới
+  if (force || (info.tag && lastAutoOpenedUpdateTag !== info.tag)) {
+    openUpdateModal(info);
+  }
+}
+
+function openUpdateModal(info) {
+  const data = info || pendingUpdateInfo;
+  if (!data || !data.has_update) return;
+  pendingUpdateInfo = data;
+  if (data.tag) lastAutoOpenedUpdateTag = data.tag;
+  $("updateModalOldVer").textContent = `v${data.current_version}`;
+  $("updateModalNewVer").textContent = `v${data.latest_version}`;
+  const notesEl = $("updateModalNotes");
+  const notes = String(data.notes || "").trim();
+  if (notes) {
+    notesEl.textContent = notes;
+    notesEl.classList.remove("hidden");
+  } else {
+    notesEl.classList.add("hidden");
+  }
+  const dlBtn = $("updateModalDownloadBtn");
+  dlBtn.disabled = false;
+  dlBtn.textContent = data.can_auto_install ? "⚡ Cập nhật ngay" : "⬇️ Tải bản mới";
+  $("updateModalProgress").classList.add("hidden");
+  $("updateModalProgressFill").style.width = "0%";
+  $("updateModalProgressFill").classList.remove("err");
+  $("updateModal").classList.remove("hidden");
+}
+
+function closeUpdateModal() {
+  $("updateModal").classList.add("hidden");
+}
+
+function handleUpdateModalProgress(prog) {
+  const box = $("updateModalProgress");
+  const textEl = $("updateModalProgressText");
+  const fillEl = $("updateModalProgressFill");
+  const dlBtn = $("updateModalDownloadBtn");
+  box.classList.remove("hidden");
+  fillEl.classList.remove("err");
+  const ver = prog.version ? ` v${prog.version}` : "";
+
+  if (prog.stage === "downloading") {
+    dlBtn.disabled = true;
+    const pct = prog.percent || 0;
+    const spd = prog.speed_bps > 0 ? ` · ${formatSpeed(prog.speed_bps)}` : "";
+    const sz =
+      prog.total > 0
+        ? ` (${formatBytes(prog.downloaded)} / ${formatBytes(prog.total)}${spd})`
+        : prog.downloaded > 0
+          ? ` (${formatBytes(prog.downloaded)}${spd})`
+          : "";
+    textEl.textContent = `⏳ Đang tải bản cập nhật${ver}... ${pct}%${sz}`;
+    fillEl.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    dlBtn.textContent = `Đang tải ${pct}%...`;
+  } else if (prog.stage === "switching") {
+    dlBtn.disabled = true;
+    dlBtn.textContent = "Đang đổi nguồn...";
+    textEl.textContent = `🔄 ${prog.message || "Đang kiểm tra và chuyển nguồn tải nhanh hơn..."}`;
+    fillEl.style.width = "70%";
+  } else if (prog.stage === "installing") {
+    dlBtn.disabled = true;
+    dlBtn.textContent = "Đang cài đặt...";
+    textEl.textContent = `🚀 Đã tải xong! Đang tự động cài đặt${ver} và mở lại DriveFlow...`;
+    fillEl.style.width = "100%";
+  } else if (prog.stage === "error") {
+    dlBtn.disabled = false;
+    dlBtn.textContent = pendingUpdateInfo?.can_auto_install ? "⚡ Thử cập nhật lại" : "⬇️ Tải bản mới";
+    textEl.textContent = `⚠️ Lỗi tải cập nhật: ${prog.error || "Không xác định"}`;
+    fillEl.classList.add("err");
+  }
 }
 
 function handleUpdateProgress(prog) {
@@ -273,6 +347,10 @@ function handleUpdateProgress(prog) {
   const textEl = $("updateBannerText");
   const dlBtn = $("updateDownloadBtn");
   banner.classList.remove("hidden");
+  const modalOpen = !$("updateModal").classList.contains("hidden");
+  if (modalOpen) {
+    handleUpdateModalProgress(prog);
+  }
   const ver = prog.version ? ` v${prog.version}` : "";
 
   if (prog.stage === "downloading") {
@@ -2606,7 +2684,7 @@ window.addEventListener(
 
     if ($("tabExplorer").classList.contains("hidden")) return;
     // Do not intercept keys while any modal dialog is open
-    const hasOpenModal = ["settingsModal", "previewModal", "uploadConflictModal", "expNameModal", "lightboxModal", "loginGuideModal"].some(
+    const hasOpenModal = ["settingsModal", "previewModal", "uploadConflictModal", "expNameModal", "lightboxModal", "loginGuideModal", "updateModal"].some(
       (id) => $(id) && !$(id).classList.contains("hidden")
     );
     if (hasOpenModal) return;
@@ -3448,6 +3526,34 @@ $("updateWebBtn").addEventListener("click", () => {
 $("updateDismissBtn").addEventListener("click", () => {
   if (pendingUpdateInfo?.tag) dismissedUpdateTag = pendingUpdateInfo.tag;
   $("updateBanner").classList.add("hidden");
+});
+$("updateModalCloseBtn").addEventListener("click", closeUpdateModal);
+$("updateModalLaterBtn").addEventListener("click", () => {
+  if (pendingUpdateInfo?.tag) dismissedUpdateTag = pendingUpdateInfo.tag;
+  closeUpdateModal();
+});
+$("updateModalWebBtn").addEventListener("click", () => {
+  window.pywebview.api.open_external_url(
+    pendingUpdateInfo?.page_url || "https://hoangdiep99.github.io/DriveFlow/"
+  );
+});
+$("updateModalDownloadBtn").addEventListener("click", async () => {
+  if (!pendingUpdateInfo?.download_url) return;
+  if (pendingUpdateInfo.can_auto_install) {
+    const active = await window.pywebview.api.get_active_transfers_count();
+    if (active > 0) {
+      const ok = confirm(
+        `Đang có ${active} tác vụ tải lên/xuống đang chạy.\nCập nhật sẽ tạm đóng ứng dụng rồi tự cài và mở lại DriveFlow.\n\nBạn có muốn tiếp tục cập nhật ngay không?`
+      );
+      if (!ok) return;
+    }
+  }
+  const res = await window.pywebview.api.start_auto_update(
+    pendingUpdateInfo.download_url,
+    pendingUpdateInfo.latest_version || "",
+    pendingUpdateInfo.fallback_url || ""
+  );
+  if (res && !res.ok && res.error) alert(res.error);
 });
 function triggerFocusUpdateCheck() {
   const now = Date.now();

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "DriveFlow"
-APP_VERSION = "2.7.15"
+APP_VERSION = "2.7.16"
 
 SPEED_WORKERS = {
     "auto": 6,

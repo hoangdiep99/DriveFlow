@@ -636,7 +636,10 @@ class AppBridge:
     ) -> dict[str, Any]:
         target_id = folder_id or self._current_exp_folder_id or "root"
         if target_id in VIRTUAL_ROOTS:
-            return {"ok": False, "error": "Vui lòng mở một thư mục cụ thể (Drive của tôi / Shared Drive) trước khi tải lên."}
+            return {
+                "ok": False,
+                "error": "Vui lòng mở một thư mục cụ thể (Drive của tôi / Shared Drive) trước khi tải lên.",
+            }
         raw_paths = [p for p in (paths or []) if p]
         if not raw_paths:
             return {"ok": False, "error": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."}
@@ -647,6 +650,11 @@ class AppBridge:
         notify = bool(self._settings.get("notify_on_done", True))
 
         def _prepare_and_dispatch() -> None:
+            # Feedback ngay trong khi backend chuẩn bị (validate đường dẫn, quét trùng tên...)
+            self._emit_to_ui(
+                "explorer_op",
+                {"busy": True, "message": f"📤 Chuẩn bị tải {len(raw_paths)} mục lên \"{target_name}\"..."},
+            )
             valid = [p for p in raw_paths if Path(p).exists()]
             if not valid:
                 self._emit_to_ui(
@@ -1509,15 +1517,20 @@ def main() -> None:
             files = (e.get("dataTransfer") or {}).get("files") or []
             paths = [f.get("pywebviewFullPath") for f in files if f.get("pywebviewFullPath")]
             if paths:
+                # Snapshot the drop target synchronously: set by the JS layer whenever
+                # files are dragged over (single & dual pane, incl. hovered folder tiles)
                 dt = dict(getattr(bridge, "_os_drop_target", None) or {})
+                account = dt.get("account_email", "")
+                folder = dt.get("folder_id", "")
+                fname = dt.get("folder_name", "")
 
                 def _handle_drop() -> None:
-                    if dt.get("layout") == "dual" and dt.get("folder_id"):
+                    if folder:
                         bridge.explorer_upload_paths(
                             paths,
-                            folder_id=dt.get("folder_id", "root"),
-                            folder_name=dt.get("folder_name", "My Drive"),
-                            account_email=dt.get("account_email", ""),
+                            folder_id=folder,
+                            folder_name=fname,
+                            account_email=account,
                         )
                     else:
                         bridge.explorer_upload_paths(paths)

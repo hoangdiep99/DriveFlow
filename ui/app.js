@@ -216,6 +216,12 @@ window.onBackendEvent = function (type, payload) {
       level: "info",
       message: `Đã nhận ${payload.count} mục kéo thả để tải lên Drive.`,
     });
+    // Feedback ngay lập tức tại khung thả, không chờ backend quét
+    const opBanner = $("expOpBanner");
+    if (opBanner.classList.contains("hidden")) {
+      opBanner.textContent = `📤 Đã nhận ${payload.count} mục — đang chuẩn bị tải lên...`;
+      opBanner.classList.remove("hidden");
+    }
   } else if (type === "explorer_op") {
     const banner = $("expOpBanner");
     if (payload.busy) {
@@ -2602,6 +2608,7 @@ $("expMainPane").addEventListener("contextmenu", (e) => {
 $("expMainPane").addEventListener("dragenter", (e) => {
   e.preventDefault();
   $("expDropHint").classList.remove("hidden");
+  updateOsDropTarget("");
 });
 
 $("expMainPane").addEventListener("dragleave", (e) => {
@@ -2612,6 +2619,49 @@ $("expMainPane").addEventListener("dragleave", (e) => {
 
 $("expMainPane").addEventListener("drop", () => {
   $("expDropHint").classList.add("hidden");
+});
+
+// OS file drop targeting: dropping onto a folder tile uploads into THAT folder
+let expDropFolderEl = null;
+const expClearDropFolderHighlight = () => {
+  if (expDropFolderEl) {
+    expDropFolderEl.classList.remove("drop-target");
+    expDropFolderEl = null;
+  }
+};
+const expFolderFromPoint = (x, y) => {
+  const el = document.elementFromPoint(x, y);
+  const tile = el && el.closest ? el.closest("#explorerList .exp-item[data-folder='1']") : null;
+  if (!tile) return null;
+  const item = expItemsCache.find((it) => it.id === tile.dataset.id);
+  return item && item.is_folder ? { id: item.id, name: item.name } : null;
+};
+const expSyncDropFolder = (x, y) => {
+  const folder = expFolderFromPoint(x, y);
+  const tile = folder ? document.querySelector(`#explorerList .exp-item[data-id="${folder.id}"]`) : null;
+  if (tile !== expDropFolderEl) {
+    expClearDropFolderHighlight();
+    expDropFolderEl = tile;
+    if (tile) tile.classList.add("drop-target");
+  }
+  updateOsDropTarget("", false, folder);
+};
+$("explorerList").addEventListener("dragover", (e) => {
+  if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+  e.preventDefault();
+  e.stopPropagation();
+  expSyncDropFolder(e.clientX, e.clientY);
+});
+$("explorerList").addEventListener("dragleave", (e) => {
+  if (e.relatedTarget && $("explorerList").contains(e.relatedTarget)) return;
+  expClearDropFolderHighlight();
+  updateOsDropTarget("", false, null);
+});
+$("explorerList").addEventListener("drop", (e) => {
+  // Sync the hovered folder target synchronously before the document-level drop handler reads it
+  const folder = expFolderFromPoint(e.clientX, e.clientY);
+  if (folder) updateOsDropTarget("", false, folder);
+  expClearDropFolderHighlight();
 });
 
 document.addEventListener("click", () => {
@@ -4412,7 +4462,7 @@ function setActiveDualPane(side) {
   $("dualPaneRight")?.classList.toggle("active-pane", activeDualPane === "right");
 }
 
-function updateOsDropTarget(side = "", force = false) {
+function updateOsDropTarget(side = "", force = false, overrideFolder = null) {
   if (!window.pywebview?.api?.set_os_drop_target) return;
   let email = "";
   let fid = "";
@@ -4424,6 +4474,15 @@ function updateOsDropTarget(side = "", force = false) {
     email = st.email || "";
     fid = cur.id || "root";
     fname = cur.name || "My Drive";
+  } else {
+    const cur = expStack[expStack.length - 1] || { id: "root", name: "My Drive" };
+    email = (savedAccounts.find((a) => a.active) || {}).email || "";
+    fid = cur.id || "root";
+    fname = cur.name || "My Drive";
+  }
+  if (overrideFolder && overrideFolder.id) {
+    fid = overrideFolder.id;
+    fname = overrideFolder.name || overrideFolder.id;
   }
   const key = `${layout}|${email}|${fid}`;
   if (!force && key === lastOsDropTargetKey) return;

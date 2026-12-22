@@ -172,11 +172,11 @@ body {
 
 /* Cards */
 .card {
-  background: var(--card-bg);
+  /* Opaque equivalent of the old blurred backdrop — avoids per-frame GPU blur re-composite */
+  background: #14172a;
   border: 1px solid var(--card-border);
   border-radius: 16px;
   padding: 18px 20px;
-  backdrop-filter: blur(12px);
 }
 
 .field-label {
@@ -1760,7 +1760,18 @@ body {
   font-weight: 700;
   color: #f0f9ff;
   flex-shrink: 0;
-  animation: updateBannerGlow 2.4s ease-in-out infinite;
+}
+
+/* Glow pulse via a pseudo-element's opacity — far cheaper than animating box-shadow */
+.update-banner::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 14px;
+  box-shadow: 0 4px 36px rgba(56, 189, 248, 0.65), 0 0 0 1px rgba(129, 140, 248, 0.55);
+  opacity: 0.2;
+  animation: updateGlowPulse 2.4s ease-in-out infinite;
+  pointer-events: none;
 }
 
 .update-banner-main {
@@ -1798,13 +1809,9 @@ body {
   gap: 8px;
 }
 
-@keyframes updateBannerGlow {
-  0%, 100% {
-    box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.25), 0 4px 24px rgba(56, 189, 248, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.18);
-  }
-  50% {
-    box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.5), 0 4px 34px rgba(56, 189, 248, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.18);
-  }
+@keyframes updateGlowPulse {
+  0%, 100% { opacity: 0.15; }
+  50% { opacity: 1; }
 }
 
 @keyframes updateDotPulse {

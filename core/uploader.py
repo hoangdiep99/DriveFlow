@@ -1452,7 +1452,7 @@ class UploadManager:
                     remaining, ema_speed[0], session_bytes[0], now - transfer_start
                 )
                 job.elapsed_sec = prev_elapsed + (now - start_time)
-                if now - last_emit[0] >= 0.25:
+                if now - last_emit[0] >= 0.35:
                     last_emit[0] = now
                     self._emit_jobs(force_save=False)
 

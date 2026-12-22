@@ -2538,6 +2538,21 @@ $("explorerList").addEventListener("mousedown", (e) => {
   let boxEl = null;
   let moved = false;
 
+  // Cache item rects once per marquee session — getBoundingClientRect per item per mousemove is O(n) DOM reads
+  let itemRects = [];
+  const cacheItemRects = () => {
+    itemRects = [];
+    listEl.querySelectorAll(".exp-item").forEach((itEl) => {
+      const r = itEl.getBoundingClientRect();
+      itemRects.push({ el: itEl, left: r.left, right: r.right, top: r.top, bottom: r.bottom });
+    });
+  };
+  cacheItemRects();
+  const onMarqueeScroll = () => {
+    if (moved) cacheItemRects();
+  };
+  listEl.addEventListener("scroll", onMarqueeScroll, { passive: true });
+
   const updateMarquee = (curX, curY) => {
     const left = Math.max(listRect.left, Math.min(startX, curX));
     const top = Math.max(listRect.top, Math.min(startY, curY));
@@ -2552,16 +2567,15 @@ $("explorerList").addEventListener("mousedown", (e) => {
     const nextSel = new Set(initialSelected);
     let firstHit = null;
     let lastHit = null;
-    listEl.querySelectorAll(".exp-item").forEach((itEl) => {
-      const r = itEl.getBoundingClientRect();
-      const overlaps = !(r.right < left || r.left > right || r.bottom < top || r.top > bottom);
+    for (const it of itemRects) {
+      const overlaps = !(it.right < left || it.left > right || it.bottom < top || it.top > bottom);
       if (overlaps) {
-        const itemId = itEl.dataset.id;
+        const itemId = it.el.dataset.id;
         nextSel.add(itemId);
         if (!firstHit) firstHit = itemId;
         lastHit = itemId;
       }
-    });
+    }
     expSelectedIds = nextSel;
     if (firstHit && !expSelectionAnchorId) expSelectionAnchorId = firstHit;
     if (lastHit) expSelectionFocusId = lastHit;
@@ -2582,6 +2596,7 @@ $("explorerList").addEventListener("mousedown", (e) => {
   const onUp = () => {
     document.removeEventListener("mousemove", onMove);
     document.removeEventListener("mouseup", onUp);
+    listEl.removeEventListener("scroll", onMarqueeScroll);
     if (boxEl) boxEl.remove();
     if (moved) {
       expJustFinishedMarquee = true;

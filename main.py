@@ -34,8 +34,10 @@ from core.updater import (
     check_for_updates,
     cleanup_old_installers,
     download_installer,
+    install_macos_update,
     launch_windows_installer,
     record_download_hit,
+    relaunch_macos_app,
 )
 from core.uploader import VIRTUAL_ROOTS, DriveExplorer, UploadManager
 
@@ -1050,8 +1052,11 @@ class AppBridge:
             return {"ok": False, "error": "Không tìm thấy link tải bản cập nhật."}
 
         target_url = download_url or fallback_url
-        # macOS or non-installer asset: prefer reachable R2 mirror, else fallback GitHub URL in browser
-        if platform.system() != "Windows" or not target_url.lower().endswith("-setup.exe"):
+        is_macos_dmg = platform.system() == "Darwin" and target_url.lower().endswith(".dmg")
+        # Non-auto-installable assets (or Windows browser fallback): open the URL in a browser
+        if not is_macos_dmg and (
+            platform.system() != "Windows" or not target_url.lower().endswith("-setup.exe")
+        ):
             open_url = target_url
             if download_url and fallback_url and download_url != fallback_url:
                 try:
@@ -1084,7 +1089,8 @@ class AppBridge:
 
                 def _on_status(msg: str) -> None:
                     status_msg[0] = msg
-                    if "chuyển" in msg.lower() or "kiểm tra" in msg.lower():
+                    low = msg.lower()
+                    if "chuyển" in low or "kiểm tra" in low or "cài" in low or "quyền" in low:
                         self._emit_to_ui(
                             "update_progress",
                             {"stage": "switching", "message": msg, "version": version},
@@ -1136,6 +1142,25 @@ class AppBridge:
                     "update_progress",
                     {"stage": "installing", "percent": 100, "version": version},
                 )
+                if platform.system() == "Darwin" and str(installer_path).lower().endswith(".dmg"):
+                    new_app = install_macos_update(installer_path, on_status=_on_status)
+                    self._manager.flush_history()
+                    self._uploader.flush_history()
+                    self._save_window_geometry()
+                    self._close_instance_socket()
+                    self._force_quit = True
+                    if self._tray:
+                        try:
+                            self._tray.stop()
+                        except Exception:
+                            pass
+                    if self._window:
+                        try:
+                            self._window.destroy()
+                        except Exception:
+                            pass
+                    relaunch_macos_app(new_app)
+                    os._exit(0)
                 self._manager.flush_history()
                 self._uploader.flush_history()
                 self._save_window_geometry()

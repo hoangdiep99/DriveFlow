@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -106,8 +107,11 @@ def _build_update_info(
     github_url = pick_download_url(assets, html_url or LANDING_PAGE_URL)
     r2_url = pick_mirror_url(assets, latest_tag)
     download_url = r2_url or github_url
+    lower_url = (download_url or "").lower()
     can_auto_install = (
-        platform.system() == "Windows" and download_url.lower().endswith("-setup.exe")
+        platform.system() == "Windows" and lower_url.endswith("-setup.exe")
+    ) or (
+        platform.system() == "Darwin" and lower_url.endswith(".dmg")
     )
     return {
         "ok": True,
@@ -695,8 +699,12 @@ def download_installer(
     update_dir = get_update_dir()
     update_dir.mkdir(parents=True, exist_ok=True)
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "", version or "latest") or "latest"
-    dest = update_dir / f"DriveFlow-Setup-{safe_ver}.exe"
-    part = dest.with_suffix(".exe.part")
+    # Same engine handles both the Windows Inno Setup installer and the macOS dmg
+    is_dmg = (url or "").lower().endswith(".dmg")
+    base_name = "DriveFlow-macOS-update" if is_dmg else "DriveFlow-Setup"
+    ext = ".dmg" if is_dmg else ".exe"
+    dest = update_dir / f"{base_name}-{safe_ver}{ext}"
+    part = dest.with_suffix(f"{ext}.part")
     cleanup_old_installers(keep_path=dest, update_dir=update_dir)
 
     candidate_urls = [u for u in (url, fallback_url) if u]
@@ -805,3 +813,112 @@ def launch_windows_installer(installer_path: Path, autostart_enabled: bool = Tru
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
         )
     subprocess.Popen(cmd, creationflags=flags, close_fds=True)
+
+
+def install_macos_update(dmg_path: Path, on_status: Optional[Callable[[str], None]] = None) -> Path:
+    """Install a downloaded macOS dmg: mount it, replace /Applications/DriveFlow.app, clear quarantine.
+
+    Returns the path of the newly installed app bundle. Raises RuntimeError with a
+    Vietnamese message on failure so the UI can surface it via the update progress modal.
+    """
+    def _status(msg: str) -> None:
+        if on_status:
+            on_status(msg)
+
+    _status("Đang mở bản cài đặt...")
+    mount_point: Optional[Path] = None
+    try:
+        probe = subprocess.run(
+            ["hdiutil", "attach", str(dmg_path), "-readonly", "-nobrowse", "-plist"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if probe.returncode != 0:
+            raise RuntimeError(f"Không thể mở bản cài đặt macOS: {probe.stderr.strip()[:200]}")
+        import plistlib as _plistlib
+
+        try:
+            mounts = _plistlib.loads(probe.stdout.encode("utf-8"))
+            entries = mounts.get("system-entities") or []
+            for e in entries:
+                mp = e.get("mount-point")
+                if mp:
+                    mount_point = Path(mp)
+                    break
+        except Exception:
+            mount_point = None
+        if mount_point is None:
+            # Fallback: last line "file system: ... mounted at /Volumes/DriveFlow"
+            for line in probe.stdout.splitlines():
+                line = line.strip()
+                if line.startswith("/Volumes/"):
+                    mount_point = Path(line.split()[-1])
+                    break
+        if mount_point is None or not (mount_point / "DriveFlow.app").exists():
+            raise RuntimeError("Bản cài không chứa ứng dụng DriveFlow.app.")
+
+        apps_dir = Path.home() / "Applications"
+        use_sudo = False
+        try:
+            apps_dir.mkdir(parents=True, exist_ok=True)
+        except PermissionError:
+            use_sudo = True
+        if not os.access(apps_dir, os.W_OK):
+            use_sudo = True
+
+        if use_sudo:
+            _status("Cần quyền quản trị để cài vào Applications...")
+            installed = _install_via_sudo(mount_point, apps_dir)
+        else:
+            _status("Đang cài vào Applications...")
+            dest_app = apps_dir / "DriveFlow.app"
+            if dest_app.exists():
+                shutil.rmtree(dest_app, ignore_errors=True)
+            shutil.copytree(mount_point / "DriveFlow.app", dest_app, dirs_exist_ok=True)
+            installed = dest_app
+
+        _status("Đang hoàn tất cài đặt...")
+        xattr = shutil.which("xattr")
+        if xattr:
+            subprocess.run([xattr, "-cr", str(installed)], capture_output=True, timeout=60)
+        return installed
+    finally:
+        if mount_point is not None:
+            subprocess.run(
+                ["hdiutil", "detach", str(mount_point), "-force"],
+                capture_output=True,
+                timeout=60,
+            )
+
+
+def _install_via_sudo(mount_point: Path, apps_dir: Path) -> Path:
+    """Copy DriveFlow.app to /Applications with a single osascript admin prompt."""
+    script = (
+        'do shell script "rm -rf \\"/Applications/DriveFlow.app\\" && '
+        'cp -R \\"' + str(mount_point / "DriveFlow.app").replace('"', '\\"')
+        + '\\" \\"/Applications/\\" && '
+        'xattr -cr \\"/Applications/DriveFlow.app\\"" '
+        'with administrator privileges with prompt "DriveFlow cần quyền quản trị để cài bản cập nhật"'
+    )
+    proc = subprocess.run(
+        ["osascript", "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        if "User canceled" in err or "user canceled" in err:
+            raise RuntimeError("Bạn đã huỷ yêu cầu quyền quản trị.")
+        raise RuntimeError(f"Không thể cài vào /Applications: {err[:200]}")
+    return Path("/Applications/DriveFlow.app")
+
+
+def relaunch_macos_app(app_path: Path) -> None:
+    """Detach-relaunch the freshly installed app after the current process exits."""
+    subprocess.Popen(
+        ["open", "-a", str(app_path)],
+        start_new_session=True,
+        close_fds=True,
+    )

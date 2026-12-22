@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 ARCH="$(uname -m)"
-echo "==> Building DriveFlow for macOS ($ARCH)..."
+APP_VERSION="$(python3 -c 'from core.config import APP_VERSION; print(APP_VERSION)' 2>/dev/null || echo "0.0.0")"
+echo "==> Building DriveFlow for macOS ($ARCH, v$APP_VERSION)..."
 
 if command -v iconutil >/dev/null 2>&1 && [ -f "assets/icon.png" ]; then
   ICONSET="assets/icon.iconset"
@@ -44,8 +45,8 @@ pyinstaller --noconfirm --windowed \
 
 PLIST="dist/DriveFlow.app/Contents/Info.plist"
 if [ -f "$PLIST" ] && [ -x "/usr/libexec/PlistBuddy" ]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.7.14" "$PLIST" 2>/dev/null || \
-    /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 2.7.14" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$PLIST" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $APP_VERSION" "$PLIST"
   /usr/libexec/PlistBuddy -c "Set :NSHighResolutionCapable true" "$PLIST" 2>/dev/null || \
     /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST"
 fi

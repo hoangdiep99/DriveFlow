@@ -618,6 +618,13 @@ class AppBridge:
             if not account_email or account_email == self._auth.get_active_email():
                 self._current_exp_folder_id = data["folder_id"]
                 self._current_exp_folder_name = data["folder_name"]
+                if (self._os_drop_target or {}).get("layout", "single") == "single":
+                    self._os_drop_target = {
+                        "account_email": account_email or self._auth.get_active_email() or "",
+                        "folder_id": data["folder_id"] or "root",
+                        "folder_name": data["folder_name"] or "My Drive",
+                        "layout": "single",
+                    }
             return {"ok": True, "data": data}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -635,6 +642,7 @@ class AppBridge:
         folder_id: str = "",
         folder_name: str = "",
         account_email: str = "",
+        ignore_quota: bool = False,
     ) -> dict[str, Any]:
         target_id = folder_id or self._current_exp_folder_id or "root"
         if target_id in VIRTUAL_ROOTS:
@@ -652,20 +660,38 @@ class AppBridge:
         notify = bool(self._settings.get("notify_on_done", True))
 
         def _prepare_and_dispatch() -> None:
-            # Feedback ngay trong khi backend chuẩn bị (validate đường dẫn, quét trùng tên...)
+            # Feedback ngay trong khi backend chuẩn bị (validate đường dẫn, check dung lượng Drive, quét trùng tên...)
             self._emit_to_ui(
                 "explorer_op",
                 {"busy": True, "message": f"📤 Chuẩn bị tải {len(raw_paths)} mục lên \"{target_name}\"..."},
             )
             valid = [p for p in raw_paths if Path(p).exists()]
             if not valid:
+                self._emit_to_ui("explorer_op", {"busy": False})
                 self._emit_to_ui(
                     "log",
                     {"ts": time.strftime("%H:%M:%S"), "level": "warn", "message": "Không tìm thấy file hoặc thư mục hợp lệ để tải lên."},
                 )
                 return
 
+            if not ignore_quota:
+                quota = self._explorer.check_upload_quota(valid, account_email=account_email or "")
+                if not quota.get("enough", True):
+                    self._emit_to_ui("explorer_op", {"busy": False})
+                    self._emit_to_ui(
+                        "upload_quota_warning",
+                        {
+                            "paths": valid,
+                            "target_folder_id": target_id,
+                            "target_folder_name": target_name,
+                            "account_email": account_email or quota.get("account_email") or "",
+                            **quota,
+                        },
+                    )
+                    return
+
             if mode != "ask":
+                self._emit_to_ui("explorer_op", {"busy": False})
                 self._uploader.enqueue(
                     local_paths=valid,
                     target_folder_id=target_id,
@@ -710,6 +736,21 @@ class AppBridge:
 
         threading.Thread(target=_prepare_and_dispatch, daemon=True).start()
         return {"ok": True, "count": len(raw_paths), "async": True}
+
+    def upload_confirm_quota(
+        self,
+        paths: list[str],
+        target_folder_id: str,
+        target_folder_name: str,
+        account_email: str = "",
+    ) -> dict[str, Any]:
+        return self.explorer_upload_paths(
+            paths,
+            folder_id=target_folder_id or "root",
+            folder_name=target_folder_name or "My Drive",
+            account_email=account_email or "",
+            ignore_quota=True,
+        )
 
     def upload_confirm_conflict(
         self,
@@ -773,11 +814,28 @@ class AppBridge:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def explorer_share(self, file_id: str, account_email: str = "") -> dict[str, Any]:
+    def explorer_share(self, file_id: str, account_email: str = "", role: str = "reader") -> dict[str, Any]:
         try:
-            link = self._explorer.get_or_create_share_link(file_id, account_email=account_email)
+            target_role = "writer" if role == "writer" else "reader"
+            link = self._explorer.get_or_create_share_link(
+                file_id, account_email=account_email, role=target_role
+            )
             pyperclip.copy(link)
-            return {"ok": True, "link": link}
+            return {"ok": True, "link": link, "role": target_role}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def explorer_unshare(self, file_id: str, account_email: str = "") -> dict[str, Any]:
+        try:
+            removed = self._explorer.revoke_share_link(file_id, account_email=account_email)
+            return {"ok": True, "removed": removed}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def copy_text(self, text: str) -> dict[str, Any]:
+        try:
+            pyperclip.copy(str(text or ""))
+            return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1290,6 +1348,9 @@ class AppBridge:
 
     def upload_prioritize(self, job_id: str, preempt: bool = False) -> bool:
         return self._uploader.prioritize_job(job_id, preempt=bool(preempt))
+
+    def upload_set_auto_share(self, job_id: str, enabled: bool) -> bool:
+        return self._uploader.set_auto_share(job_id, bool(enabled))
 
     def upload_cancel(self, job_id: str) -> bool:
         return self._uploader.cancel_job(job_id)

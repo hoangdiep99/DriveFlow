@@ -68,6 +68,58 @@ class DriveExplorer:
             "email": user.get("emailAddress") or account_email or "",
         }
 
+    def check_upload_quota(self, local_paths: list[str], account_email: str = "") -> dict[str, Any]:
+        """Estimate total local upload size and compare with destination Google Drive free space."""
+        total_bytes = 0
+        total_files = 0
+        for raw_p in local_paths or []:
+            p = Path(raw_p)
+            if not p.exists():
+                continue
+            try:
+                if p.is_file():
+                    total_files += 1
+                    total_bytes += p.stat().st_size
+                elif p.is_dir():
+                    for dirpath, _, filenames in os.walk(p):
+                        for fname in filenames:
+                            fpath = Path(dirpath) / fname
+                            try:
+                                if fpath.is_file():
+                                    total_files += 1
+                                    total_bytes += fpath.stat().st_size
+                            except OSError:
+                                pass
+            except OSError:
+                pass
+        try:
+            info = self.get_storage_info(account_email)
+        except Exception:
+            return {
+                "enough": True,
+                "needed_bytes": total_bytes,
+                "free_bytes": 0,
+                "deficit_bytes": 0,
+                "limit_bytes": 0,
+                "usage_bytes": 0,
+                "total_files": total_files,
+                "account_email": account_email or "",
+            }
+        limit = int(info.get("limit") or 0)
+        usage = int(info.get("usage") or 0)
+        free_bytes = int(info.get("free_bytes") or 0)
+        enough = True if limit <= 0 else (total_bytes <= free_bytes)
+        return {
+            "enough": enough,
+            "needed_bytes": total_bytes,
+            "free_bytes": free_bytes,
+            "deficit_bytes": max(0, total_bytes - free_bytes) if not enough else 0,
+            "limit_bytes": limit,
+            "usage_bytes": usage,
+            "total_files": total_files,
+            "account_email": info.get("email") or account_email or "",
+        }
+
     def list_shared_drives(self, account_email: str = "") -> list[dict[str, Any]]:
         svc = self._require_service(account_email)
         drives: list[dict[str, Any]] = []
@@ -248,18 +300,30 @@ class DriveExplorer:
         )
         return created
 
-    def get_or_create_share_link(self, file_id: str, account_email: str = "") -> str:
+    def get_or_create_share_link(
+        self, file_id: str, account_email: str = "", role: str = "reader"
+    ) -> str:
         svc = self._require_service(account_email)
+        target_role = "writer" if role == "writer" else "reader"
         perms = (
             svc.permissions()
             .list(fileId=file_id, fields="permissions(id,type,role)", supportsAllDrives=True)
             .execute()
         )
-        has_anyone = any(p.get("type") == "anyone" for p in perms.get("permissions", []))
-        if not has_anyone:
+        anyone_perms = [p for p in perms.get("permissions", []) if p.get("type") == "anyone"]
+        if anyone_perms:
+            perm = anyone_perms[0]
+            if perm.get("role") != target_role and perm.get("id"):
+                svc.permissions().update(
+                    fileId=file_id,
+                    permissionId=perm["id"],
+                    body={"role": target_role},
+                    supportsAllDrives=True,
+                ).execute()
+        else:
             svc.permissions().create(
                 fileId=file_id,
-                body={"type": "anyone", "role": "reader"},
+                body={"type": "anyone", "role": target_role},
                 supportsAllDrives=True,
             ).execute()
         meta = (
@@ -268,6 +332,24 @@ class DriveExplorer:
             .execute()
         )
         return meta.get("webViewLink") or f"https://drive.google.com/open?id={file_id}"
+
+    def revoke_share_link(self, file_id: str, account_email: str = "") -> int:
+        svc = self._require_service(account_email)
+        perms = (
+            svc.permissions()
+            .list(fileId=file_id, fields="permissions(id,type,role)", supportsAllDrives=True)
+            .execute()
+        )
+        removed = 0
+        for p in perms.get("permissions", []):
+            if p.get("type") == "anyone" and p.get("id"):
+                svc.permissions().delete(
+                    fileId=file_id,
+                    permissionId=p["id"],
+                    supportsAllDrives=True,
+                ).execute()
+                removed += 1
+        return removed
 
     def rename_item(self, file_id: str, new_name: str, account_email: str = "") -> None:
         svc = self._require_service(account_email)
@@ -472,6 +554,9 @@ class UploadJob:
     error_message: str = ""
     interrupted_by_shutdown: bool = field(default=False, repr=False)
     account_email: str = ""
+    auto_share_on_done: bool = False
+    share_target_id: str = ""
+    shared_link: str = ""
     tasks: list[UploadFileTask] = field(default_factory=list, repr=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     pause_event: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -507,6 +592,9 @@ class UploadJob:
             "upload_workers": self.upload_workers,
             "conflict_mode": self.conflict_mode,
             "account_email": self.account_email,
+            "auto_share_on_done": self.auto_share_on_done,
+            "share_target_id": self.share_target_id,
+            "shared_link": self.shared_link,
         }
 
     def to_history_dict(self) -> dict[str, Any]:
@@ -669,6 +757,9 @@ class UploadManager:
                     error_message=item.get("error_message") or "",
                     interrupted_by_shutdown=interrupted,
                     account_email=item.get("account_email") or "",
+                    auto_share_on_done=bool(item.get("auto_share_on_done", False)),
+                    share_target_id=item.get("share_target_id") or "",
+                    shared_link=item.get("shared_link") or "",
                     tasks=tasks,
                 )
                 if job.status == "paused":
@@ -889,6 +980,15 @@ class UploadManager:
         if preempt_active_id:
             self.pause_job(preempt_active_id)
         self._log("info", f"Ưu tiên tải lên trước: {job.title}")
+        self._emit_jobs()
+        return True
+
+    def set_auto_share(self, job_id: str, enabled: bool) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            job.auto_share_on_done = bool(enabled)
         self._emit_jobs()
         return True
 
@@ -1328,6 +1428,8 @@ class UploadManager:
                     root_drive_id = self._ensure_drive_folder(
                         svc, job.target_folder_id, p.name, folder_cache, account_email=job.account_email
                     )
+                    if len(job.local_paths) == 1 and not job.share_target_id:
+                        job.share_target_id = root_drive_id
                     for dirpath, _, filenames in os.walk(p):
                         if self._is_stopped(job):
                             break
@@ -1555,7 +1657,33 @@ class UploadManager:
         else:
             job.status = "done"
             done_total = job.completed_files + job.skipped_files
-            msg = f"Tải lên hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}"
+            share_suffix = ""
+            if job.auto_share_on_done:
+                share_id = job.share_target_id or job.target_folder_id
+                if share_id and share_id != "root":
+                    try:
+                        link = DriveExplorer(self.auth).get_or_create_share_link(
+                            share_id, account_email=job.account_email, role="reader"
+                        )
+                        job.shared_link = link
+                        try:
+                            import pyperclip
+                            pyperclip.copy(link)
+                        except Exception:
+                            pass
+                        self.on_event(
+                            "explorer_item_shared",
+                            {
+                                "id": share_id,
+                                "account_email": job.account_email,
+                                "shared": True,
+                                "link": link,
+                            },
+                        )
+                        share_suffix = " · Đã tự bật share & copy link"
+                    except Exception as exc:
+                        self._log("warn", f"Không thể tự bật link share cho '{job.title}': {exc}")
+            msg = f"Tải lên hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}{share_suffix}"
             self._log("success", msg)
             if job.notify_on_done:
                 notify_desktop("DriveFlow — Tải lên xong", msg)

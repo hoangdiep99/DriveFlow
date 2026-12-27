@@ -2944,6 +2944,150 @@ def test_system_wake_lock_multi_token_and_single_worker_thread():
         wl.shutdown()
 
 
+def test_check_upload_quota_enough_deficit_and_unlimited(tmp_path):
+    from core.uploader import DriveExplorer
+
+    f1 = tmp_path / "raw1.nef"
+    f1.write_bytes(b"x" * 1000)
+    sub = tmp_path / "album"
+    sub.mkdir()
+    (sub / "raw2.nef").write_bytes(b"y" * 2500)
+
+    class _FakeAuth:
+        def get_service(self, *_a, **_kw):
+            return None
+
+    exp = DriveExplorer(_FakeAuth())
+
+    # Not enough quota (free = 2000 < needed = 3500)
+    exp.get_storage_info = lambda _acc="": {
+        "limit": 10000, "usage": 8000, "free_bytes": 2000, "email": "studio@test.com"
+    }
+    res_low = exp.check_upload_quota([str(f1), str(sub)])
+    assert res_low["enough"] is False
+    assert res_low["needed_bytes"] == 3500
+    assert res_low["deficit_bytes"] == 1500
+    assert res_low["total_files"] == 2
+
+    # Enough quota (free = 5000 >= 3500)
+    exp.get_storage_info = lambda _acc="": {
+        "limit": 10000, "usage": 5000, "free_bytes": 5000, "email": "studio@test.com"
+    }
+    res_ok = exp.check_upload_quota([str(f1), str(sub)])
+    assert res_ok["enough"] is True
+    assert res_ok["deficit_bytes"] == 0
+
+    # Unlimited account (limit = 0)
+    exp.get_storage_info = lambda _acc="": {
+        "limit": 0, "usage": 999999, "free_bytes": 0, "email": "corp@test.com"
+    }
+    assert exp.check_upload_quota([str(f1)])["enough"] is True
+
+
+def test_share_link_roles_and_revoke():
+    from core.uploader import DriveExplorer
+
+    perms_store = [{"id": "owner-1", "type": "user", "role": "owner"}]
+    calls = []
+
+    class _Exec:
+        def __init__(self, val):
+            self._val = val
+
+        def execute(self):
+            return self._val
+
+    class _Perms:
+        def list(self, **_kw):
+            return _Exec({"permissions": list(perms_store)})
+
+        def create(self, body, **_kw):
+            calls.append(("create", body["role"]))
+            perms_store.append({"id": "pub-1", "type": body["type"], "role": body["role"]})
+            return _Exec({"id": "pub-1"})
+
+        def update(self, permissionId, body, **_kw):
+            calls.append(("update", permissionId, body["role"]))
+            for p in perms_store:
+                if p["id"] == permissionId:
+                    p["role"] = body["role"]
+            return _Exec({"id": permissionId})
+
+        def delete(self, permissionId, **_kw):
+            calls.append(("delete", permissionId))
+            perms_store[:] = [p for p in perms_store if p["id"] != permissionId]
+            return _Exec({})
+
+    class _Files:
+        def get(self, fileId, **_kw):
+            return _Exec({"webViewLink": f"https://drive.google.com/drive/folders/{fileId}"})
+
+    class _Svc:
+        def permissions(self):
+            return _Perms()
+
+        def files(self):
+            return _Files()
+
+    class _FakeAuth:
+        def get_service(self, *_a, **_kw):
+            return _Svc()
+
+        def get_service_for_account(self, *_a, **_kw):
+            return _Svc()
+
+    exp = DriveExplorer(_FakeAuth())
+
+    # 1. Create public reader link
+    link = exp.get_or_create_share_link("folder123", role="reader")
+    assert link == "https://drive.google.com/drive/folders/folder123"
+    assert ("create", "reader") in calls
+
+    # 2. Upgrade existing public link from reader -> writer
+    exp.get_or_create_share_link("folder123", role="writer")
+    assert ("update", "pub-1", "writer") in calls
+
+    # 3. Revoke removes only public 'anyone' permission and preserves owner
+    removed = exp.revoke_share_link("folder123")
+    assert removed == 1
+    assert ("delete", "pub-1") in calls
+    assert len(perms_store) == 1 and perms_store[0]["id"] == "owner-1"
+
+
+def test_upload_set_auto_share_toggle(tmp_path):
+    from core.uploader import UploadJob, UploadManager
+
+    events = []
+
+    class _FakeAuth:
+        def get_service(self, *_a, **_kw):
+            return None
+
+    mgr = UploadManager(
+        auth=_FakeAuth(),
+        on_event=lambda et, pl: events.append((et, pl)),
+        history_path=tmp_path / "hist.json",
+    )
+    job = UploadJob(
+        job_id="job_as_1",
+        local_paths=[str(tmp_path)],
+        target_folder_id="fld_target",
+        target_folder_name="Album Khach",
+        status="paused",
+    )
+    job.pause_event.set()
+    with mgr._lock:
+        mgr._jobs[job.job_id] = job
+        mgr._job_order.append(job.job_id)
+
+    assert mgr.set_auto_share("job_as_1", True) is True
+    assert job.to_dict()["auto_share_on_done"] is True
+    assert mgr.set_auto_share("job_as_1", False) is True
+    assert job.to_dict()["auto_share_on_done"] is False
+    assert mgr.set_auto_share("missing", True) is False
+
+
+
 
 
 

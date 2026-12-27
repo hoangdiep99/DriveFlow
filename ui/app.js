@@ -256,6 +256,12 @@ window.onBackendEvent = function (type, payload) {
     handleCleanerEvent(payload);
   } else if (type === "upload_conflict_prompt") {
     openUploadConflictModal(payload);
+  } else if (type === "upload_quota_warning") {
+    handleUploadQuotaWarning(payload);
+  } else if (type === "explorer_item_shared") {
+    if (payload && payload.id) {
+      markItemSharedInUi(payload.id, payload.account_email || "", payload.shared !== false);
+    }
   } else if (type === "explorer_item_added") {
     handleExplorerItemAdded(payload);
   } else if (type === "explorer_items_batch") {
@@ -1628,7 +1634,7 @@ function renderTreeNode(id, name, icon = "📁", expandable = true) {
     : "";
   return `
     <div>
-      <div class="tree-node-row ${curId === id ? "active" : ""}" onclick="selectTreeFolder('${id}', '${escapeHtml(name).replace(/'/g, "\\'")}')">
+      <div class="tree-node-row ${curId === id ? "active" : ""}" data-tree-id="${escapeHtml(id)}" data-tree-name="${escapeHtml(name)}" onclick="selectTreeFolder('${id}', '${escapeHtml(name).replace(/'/g, "\\'")}')">
         ${caretHtml}
         <span>${icon}</span>
         <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(name)}</span>
@@ -1738,21 +1744,22 @@ function renderThumbHtml(it, isSmall = false) {
   return isSmall ? `<span style="font-size:16px;">📄</span>` : FILE_SVG;
 }
 
-function markItemSharedInUi(id, accountEmail = "") {
+function markItemSharedInUi(id, accountEmail = "", isShared = true) {
   if (!id) return;
+  const nextShared = Boolean(isShared);
   let singleChanged = false;
   expItemsCache = expItemsCache.map((it) => {
-    if (it.id === id && !it.shared) {
+    if (it.id === id && Boolean(it.shared) !== nextShared) {
       singleChanged = true;
-      return { ...it, shared: true };
+      return { ...it, shared: nextShared };
     }
     return it;
   });
   let treeChanged = false;
   for (const pid of Object.keys(treeChildrenMap)) {
     const list = treeChildrenMap[pid];
-    if (Array.isArray(list) && list.some((c) => c.id === id && !c.shared)) {
-      treeChildrenMap[pid] = list.map((c) => (c.id === id ? { ...c, shared: true } : c));
+    if (Array.isArray(list) && list.some((c) => c.id === id && Boolean(c.shared) !== nextShared)) {
+      treeChildrenMap[pid] = list.map((c) => (c.id === id ? { ...c, shared: nextShared } : c));
       treeChanged = true;
     }
   }
@@ -1762,8 +1769,8 @@ function markItemSharedInUi(id, accountEmail = "") {
     ["left", "right"].forEach((s) => {
       const st = dualState[s];
       if (!st || (accountEmail && st.email !== accountEmail)) return;
-      if (st.items.some((it) => it.id === id && !it.shared)) {
-        st.items = st.items.map((it) => (it.id === id ? { ...it, shared: true } : it));
+      if (st.items.some((it) => it.id === id && Boolean(it.shared) !== nextShared)) {
+        st.items = st.items.map((it) => (it.id === id ? { ...it, shared: nextShared } : it));
         renderDualPane(s);
       }
     });
@@ -1786,9 +1793,11 @@ function renderExplorerItemHtml(it) {
   const shareNote = it.shared ? "\n👥 Đang chia sẻ" : "";
   const tip = (it.folder_path ? `${it.name}\n📁 ${it.folder_path}` : it.name) + shareNote;
 
+  const isFolderAttr = it.is_folder ? "1" : "0";
+
   if (["xl", "lg", "md", "sm"].includes(expViewMode)) {
     return `
-      <div class="exp-item exp-grid-item ${sel} ${cut}" data-id="${it.id}" title="${escapeHtml(tip)}">
+      <div class="exp-item exp-grid-item ${sel} ${cut}" data-id="${it.id}" data-folder="${isFolderAttr}" title="${escapeHtml(tip)}">
         <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
         <div class="exp-item-name">${escapeHtml(it.name)}</div>
         ${it.folder_path ? `<div class="exp-item-path">📁 ${escapeHtml(it.folder_path)}</div>` : ""}
@@ -1801,7 +1810,7 @@ function renderExplorerItemHtml(it) {
       : `${getItemTypeLabel(it)} · ${formatBytes(it.size)} · ${it.modifiedTime || ""}`;
     const sub = it.folder_path ? `📁 ${it.folder_path} · ${baseSub}` : baseSub;
     return `
-      <div class="exp-item exp-tile-item ${sel} ${cut}" data-id="${it.id}" title="${escapeHtml(tip)}">
+      <div class="exp-item exp-tile-item ${sel} ${cut}" data-id="${it.id}" data-folder="${isFolderAttr}" title="${escapeHtml(tip)}">
         <div class="exp-thumb-box">${renderThumbHtml(it, false)}</div>
         <div class="exp-tile-info">
           <div class="exp-item-name">${escapeHtml(it.name)}</div>
@@ -1812,7 +1821,7 @@ function renderExplorerItemHtml(it) {
   }
   if (expViewMode === "details") {
     return `
-      <div class="exp-item details-row ${sel} ${cut}" data-id="${it.id}" title="${escapeHtml(tip)}">
+      <div class="exp-item details-row ${sel} ${cut}" data-id="${it.id}" data-folder="${isFolderAttr}" title="${escapeHtml(tip)}">
         <div class="details-name-cell">
           ${renderThumbHtml(it, true)}
           <div style="min-width:0;overflow:hidden;">
@@ -1827,7 +1836,7 @@ function renderExplorerItemHtml(it) {
     `;
   }
   return `
-    <div class="exp-item exp-row ${sel} ${cut}" data-id="${it.id}" title="${escapeHtml(tip)}">
+    <div class="exp-item exp-row ${sel} ${cut}" data-id="${it.id}" data-folder="${isFolderAttr}" title="${escapeHtml(tip)}">
       ${renderThumbHtml(it, true)}
       <span class="exp-name">${escapeHtml(it.name)}</span>
       ${it.folder_path ? `<span class="exp-row-path">📁 ${escapeHtml(it.folder_path)}</span>` : ""}
@@ -2228,7 +2237,9 @@ function showItemContextMenu(x, y, item) {
   menu.innerHTML = `
     ${selectedCount === 1 ? `<button class="ctx-item" id="ctxOpen"><span>${openLabel}</span><span class="ctx-shortcut">Enter</span></button>` : ""}
     ${hasReveal ? `<button class="ctx-item" id="ctxRevealFolder"><span>📍 Mở thư mục chứa mục này</span></button>` : ""}
-    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxShare"><span>🔗 Lấy link share</span></button>` : ""}
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxShareView"><span>🔗 Chia sẻ (Chỉ xem)</span></button>` : ""}
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxShareEdit"><span>✏️ Chia sẻ (Chỉnh sửa)</span></button>` : ""}
+    ${selectedCount === 1 && item.shared ? `<button class="ctx-item danger" id="ctxUnshare"><span>🔒 Thu hồi chia sẻ</span></button>` : ""}
     <button class="ctx-item" id="ctxDownload"><span>↓ Tải về máy${countSuffix}</span></button>
     <div class="exp-menu-sep"></div>
     <button class="ctx-item" id="ctxCopy"><span>📋 Sao chép${countSuffix}</span><span class="ctx-shortcut">${MOD_KEY}C</span></button>
@@ -2242,7 +2253,9 @@ function showItemContextMenu(x, y, item) {
   if ($("ctxRevealFolder")) {
     $("ctxRevealFolder").onclick = () => { hideContextMenu(); revealItemInFolder(item); };
   }
-  if ($("ctxShare")) $("ctxShare").onclick = () => { hideContextMenu(); window.shareExpItem(item.id, item.name); };
+  if ($("ctxShareView")) $("ctxShareView").onclick = () => { hideContextMenu(); window.shareExpItem(item.id, item.name, "reader"); };
+  if ($("ctxShareEdit")) $("ctxShareEdit").onclick = () => { hideContextMenu(); window.shareExpItem(item.id, item.name, "writer"); };
+  if ($("ctxUnshare")) $("ctxUnshare").onclick = () => { hideContextMenu(); window.unshareExpItem(item.id, item.name); };
   $("ctxDownload").onclick = () => { hideContextMenu(); window.downloadSelectedExpItems(item); };
   $("ctxCopy").onclick = () => { hideContextMenu(); copySelected("copy"); };
   $("ctxCut").onclick = () => { hideContextMenu(); copySelected("cut"); };
@@ -2275,7 +2288,9 @@ function showBlankContextMenu(x, y) {
     <button class="ctx-item" id="ctxUpFiles"><span>↑ Tải file lên đây</span></button>
     <button class="ctx-item" id="ctxUpFolder"><span>📁 Tải thư mục lên đây</span></button>
     <div class="exp-menu-sep"></div>
-    <button class="ctx-item" id="ctxShareCur"><span>🔗 Lấy link share thư mục này</span></button>
+    <button class="ctx-item" id="ctxShareCur"><span>🔗 Chia sẻ thư mục này (Chỉ xem)</span></button>
+    <button class="ctx-item" id="ctxShareCurEdit"><span>✏️ Chia sẻ thư mục này (Chỉnh sửa)</span></button>
+    ${cur.id && cur.id !== "root" && !cur.id.startsWith("__") ? `<button class="ctx-item danger" id="ctxUnshareCur"><span>🔒 Thu hồi chia sẻ thư mục này</span></button>` : ""}
     <button class="ctx-item" id="ctxRefresh"><span>↻ Làm mới</span><span class="ctx-shortcut">F5</span></button>
   `;
   positionContextMenu(menu, x, y);
@@ -2284,7 +2299,9 @@ function showBlankContextMenu(x, y) {
   $("ctxPaste").onclick = () => { hideContextMenu(); pasteHere(); };
   $("ctxUpFiles").onclick = () => { hideContextMenu(); $("expUploadFilesBtn").click(); };
   $("ctxUpFolder").onclick = () => { hideContextMenu(); $("expUploadFolderBtn").click(); };
-  $("ctxShareCur").onclick = () => { hideContextMenu(); window.shareExpItem(cur.id, cur.name); };
+  $("ctxShareCur").onclick = () => { hideContextMenu(); window.shareExpItem(cur.id, cur.name, "reader"); };
+  $("ctxShareCurEdit").onclick = () => { hideContextMenu(); window.shareExpItem(cur.id, cur.name, "writer"); };
+  if ($("ctxUnshareCur")) $("ctxUnshareCur").onclick = () => { hideContextMenu(); window.unshareExpItem(cur.id, cur.name); };
   $("ctxRefresh").onclick = () => { hideContextMenu(); refreshExplorerAll(); };
 }
 
@@ -2622,22 +2639,6 @@ $("expMainPane").addEventListener("contextmenu", (e) => {
   showBlankContextMenu(e.clientX, e.clientY);
 });
 
-$("expMainPane").addEventListener("dragenter", (e) => {
-  e.preventDefault();
-  $("expDropHint").classList.remove("hidden");
-  updateOsDropTarget("");
-});
-
-$("expMainPane").addEventListener("dragleave", (e) => {
-  if (!e.currentTarget.contains(e.relatedTarget)) {
-    $("expDropHint").classList.add("hidden");
-  }
-});
-
-$("expMainPane").addEventListener("drop", () => {
-  $("expDropHint").classList.add("hidden");
-});
-
 // OS file drop targeting: dropping onto a folder tile uploads into THAT folder
 let expDropFolderEl = null;
 const expClearDropFolderHighlight = () => {
@@ -2651,18 +2652,56 @@ const expFolderFromPoint = (x, y) => {
   const tile = el && el.closest ? el.closest("#explorerList .exp-item[data-folder='1']") : null;
   if (!tile) return null;
   const item = expItemsCache.find((it) => it.id === tile.dataset.id);
-  return item && item.is_folder ? { id: item.id, name: item.name } : null;
+  return item && item.is_folder ? { id: item.id, name: item.name, el: tile } : null;
 };
 const expSyncDropFolder = (x, y) => {
   const folder = expFolderFromPoint(x, y);
-  const tile = folder ? document.querySelector(`#explorerList .exp-item[data-id="${folder.id}"]`) : null;
+  const tile = folder ? folder.el : null;
   if (tile !== expDropFolderEl) {
     expClearDropFolderHighlight();
     expDropFolderEl = tile;
     if (tile) tile.classList.add("drop-target");
   }
+  const hint = $("expDropHint");
+  if (hint) {
+    if (folder) {
+      hint.classList.add("hidden");
+    } else {
+      const cur = expStack[expStack.length - 1] || { name: "My Drive" };
+      hint.textContent = `📤 Thả file / thư mục vào "${cur.name || "My Drive"}" để tải lên`;
+      hint.classList.remove("hidden");
+    }
+  }
   updateOsDropTarget("", false, folder);
 };
+
+$("expMainPane").addEventListener("dragenter", (e) => {
+  if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+  e.preventDefault();
+  expSyncDropFolder(e.clientX, e.clientY);
+});
+
+$("expMainPane").addEventListener("dragover", (e) => {
+  if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+  e.preventDefault();
+  expSyncDropFolder(e.clientX, e.clientY);
+});
+
+$("expMainPane").addEventListener("dragleave", (e) => {
+  if (!e.currentTarget.contains(e.relatedTarget)) {
+    $("expDropHint").classList.add("hidden");
+    expClearDropFolderHighlight();
+    updateOsDropTarget("", false, null);
+  }
+});
+
+$("expMainPane").addEventListener("drop", (e) => {
+  const folder = expFolderFromPoint(e.clientX, e.clientY);
+  if (folder) updateOsDropTarget("", false, folder);
+  $("expDropHint").classList.add("hidden");
+  expClearDropFolderHighlight();
+});
+
 $("explorerList").addEventListener("dragover", (e) => {
   if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
   e.preventDefault();
@@ -2675,10 +2714,63 @@ $("explorerList").addEventListener("dragleave", (e) => {
   updateOsDropTarget("", false, null);
 });
 $("explorerList").addEventListener("drop", (e) => {
-  // Sync the hovered folder target synchronously before the document-level drop handler reads it
+  // Sync the hovered folder target before the document-level drop handler reads it
   const folder = expFolderFromPoint(e.clientX, e.clientY);
   if (folder) updateOsDropTarget("", false, folder);
   expClearDropFolderHighlight();
+  $("expDropHint").classList.add("hidden");
+});
+
+// OS file drop onto left folder tree (#explorerTree)
+let expTreeDropRowEl = null;
+const expClearTreeDropHighlight = () => {
+  if (expTreeDropRowEl) {
+    expTreeDropRowEl.classList.remove("drop-target");
+    expTreeDropRowEl = null;
+  }
+};
+const expTreeFolderFromPoint = (x, y) => {
+  const el = document.elementFromPoint(x, y);
+  const row = el && el.closest ? el.closest("#explorerTree .tree-node-row[data-tree-id]") : null;
+  if (!row) return null;
+  const id = row.dataset.treeId || "";
+  if (!id || id.startsWith("__")) return null;
+  return { id, name: row.dataset.treeName || id, el: row };
+};
+const expSyncTreeDropFolder = (x, y) => {
+  const folder = expTreeFolderFromPoint(x, y);
+  const row = folder ? folder.el : null;
+  if (row !== expTreeDropRowEl) {
+    expClearTreeDropHighlight();
+    expTreeDropRowEl = row;
+    if (row) row.classList.add("drop-target");
+  }
+  if (folder) {
+    $("expDropHint")?.classList.add("hidden");
+    updateOsDropTarget("", false, folder);
+  }
+};
+$("explorerTree")?.addEventListener("dragenter", (e) => {
+  if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+  e.preventDefault();
+  e.stopPropagation();
+  expSyncTreeDropFolder(e.clientX, e.clientY);
+});
+$("explorerTree")?.addEventListener("dragover", (e) => {
+  if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+  e.preventDefault();
+  e.stopPropagation();
+  expSyncTreeDropFolder(e.clientX, e.clientY);
+});
+$("explorerTree")?.addEventListener("dragleave", (e) => {
+  if (e.relatedTarget && $("explorerTree").contains(e.relatedTarget)) return;
+  expClearTreeDropHighlight();
+  updateOsDropTarget("", false, null);
+});
+$("explorerTree")?.addEventListener("drop", (e) => {
+  const folder = expTreeFolderFromPoint(e.clientX, e.clientY);
+  if (folder) updateOsDropTarget("", false, folder);
+  expClearTreeDropHighlight();
 });
 
 document.addEventListener("click", () => {
@@ -3328,6 +3420,7 @@ async function loadExplorer(folderId, search, opts = {}) {
     expSelectionFocusId = opts.selectId;
   }
   renderExplorerItems();
+  if (expLayoutMode !== "dual") updateOsDropTarget("", true);
   if (opts.selectId) {
     const row = document.querySelector(`#explorerList .exp-item[data-id="${opts.selectId}"]`);
     if (row) row.scrollIntoView({ block: "nearest" });
@@ -3345,18 +3438,35 @@ window.openExpFolder = (id, name) => {
   renderTree();
 };
 
-window.shareExpItem = async (id, name) => {
-  const res = await window.pywebview.api.explorer_share(id);
+window.shareExpItem = async (id, name, role = "reader") => {
+  const roleLabel = role === "writer" ? "Chỉnh sửa" : "Chỉ xem";
+  const res = await window.pywebview.api.explorer_share(id, "", role);
   if (res && res.ok) {
-    markItemSharedInUi(id);
+    markItemSharedInUi(id, "", true);
     appendLog({
       ts: new Date().toTimeString().slice(0, 8),
       level: "success",
-      message: `Đã copy link share '${name}': ${res.link}`,
+      message: `Đã copy link share (${roleLabel}) '${name}': ${res.link}`,
     });
-    alert(`Đã tạo & copy link share:\n${res.link}`);
+    alert(`Đã tạo & copy link share (${roleLabel}):\n${res.link}`);
   } else {
     alert(res?.error || "Không thể lấy link share.");
+  }
+};
+
+window.unshareExpItem = async (id, name) => {
+  if (!confirm(`Thu hồi link chia sẻ công khai của "${name}"?\nNgười có link cũ sẽ không thể truy cập được nữa.`)) return;
+  const res = await window.pywebview.api.explorer_unshare(id, "");
+  if (res && res.ok) {
+    markItemSharedInUi(id, "", false);
+    appendLog({
+      ts: new Date().toTimeString().slice(0, 8),
+      level: "info",
+      message: `Đã tắt chia sẻ công khai cho '${name}'.`,
+    });
+    alert(res.removed > 0 ? `Đã tắt chia sẻ công khai cho "${name}".` : `"${name}" hiện không bật chia sẻ công khai.`);
+  } else {
+    alert(res?.error || "Không thể thu hồi chia sẻ.");
   }
 };
 
@@ -3876,7 +3986,7 @@ function renderUploadJobs(jobs) {
   }
 
   const sig = jobs
-    .map((j) => `${j.job_id}:${j.status}:${j.failed_files || 0}:${j.title || ""}`)
+    .map((j) => `${j.job_id}:${j.status}:${j.failed_files || 0}:${j.auto_share_on_done ? 1 : 0}:${j.shared_link || ""}:${j.title || ""}`)
     .join("|");
   if (sig === lastUploadJobsSig) {
     jobs.forEach((job) => {
@@ -3940,10 +4050,20 @@ function renderUploadJobs(jobs) {
             : "")
         : "";
 
+      const autoShareBtn =
+        isRunning || isPaused
+          ? `<button class="btn-auto-share ${job.auto_share_on_done ? "active" : ""}" title="Khi tải lên xong sẽ tự bật link chia sẻ (Chỉ xem) & copy sẵn vào clipboard" onclick="event.stopPropagation(); toggleUploadAutoShare('${job.job_id}', ${job.auto_share_on_done ? "false" : "true"})">${job.auto_share_on_done ? "✓ Xong tự share" : "🔗 Xong tự share"}</button>`
+          : "";
+      const copyShareBtn =
+        job.status === "done" && job.shared_link
+          ? `<button class="btn-copy-share" title="Copy lại link chia sẻ đã tự tạo" onclick="event.stopPropagation(); copyUploadShareLink('${job.job_id}')">📋 Copy link</button>`
+          : "";
+
       let actions = "";
       if (isRunning) {
         actions = `
           ${prioBtnsUp}
+          ${autoShareBtn}
           ${openDriveBtn}
           ${openSrcBtn}
           <button class="btn-pause" onclick="event.stopPropagation(); pauseUpload('${job.job_id}')">⏸ Tạm dừng</button>
@@ -3952,6 +4072,7 @@ function renderUploadJobs(jobs) {
       } else if (isPaused) {
         actions = `
           ${prioBtnsUp}
+          ${autoShareBtn}
           ${openDriveBtn}
           ${openSrcBtn}
           <button class="btn-resume" onclick="event.stopPropagation(); resumeUpload('${job.job_id}')">▶ Tiếp tục</button>
@@ -3965,6 +4086,7 @@ function renderUploadJobs(jobs) {
             : "";
         actions = `
           ${retryBtn}
+          ${copyShareBtn}
           ${openDriveBtn}
           ${openSrcBtn}
           <button class="icon-action-btn" title="Xoá khỏi danh sách" onclick="event.stopPropagation(); removeUpload('${job.job_id}')">×</button>
@@ -4005,6 +4127,40 @@ function renderUploadJobs(jobs) {
 
 // --- Upload Conflict Prompt Modal ---
 let pendingUploadConflict = null;
+
+window.toggleUploadAutoShare = async (jobId, enabled) => {
+  await window.pywebview.api.upload_set_auto_share(jobId, Boolean(enabled));
+};
+
+window.copyUploadShareLink = async (jobId) => {
+  const job = latestUploadJobsMap[jobId];
+  if (!job || !job.shared_link) return;
+  await window.pywebview.api.copy_text(job.shared_link);
+  alert(`Đã copy link chia sẻ:\n${job.shared_link}`);
+};
+
+function handleUploadQuotaWarning(data) {
+  if (!data || !Array.isArray(data.paths) || !data.paths.length) return;
+  const acc = data.account_email ? ` (${data.account_email})` : "";
+  const needed = formatBytes(data.needed_bytes || 0);
+  const free = formatBytes(data.free_bytes || 0);
+  const deficit = formatBytes(data.deficit_bytes || 0);
+  const files = Number(data.total_files || 0).toLocaleString("vi-VN");
+  const ok = confirm(
+    `⚠️ Google Drive${acc} không đủ dung lượng trống!\n\n` +
+      `• Cần tải lên: ${needed} (${files} file)\n` +
+      `• Drive còn trống: ${free} (thiếu ~${deficit})\n\n` +
+      `Bạn vẫn muốn tiếp tục tải lên không? (Nên dọn Thùng rác hoặc chuyển sang tài khoản khác trước)`
+  );
+  if (ok) {
+    window.pywebview.api.upload_confirm_quota(
+      data.paths,
+      data.target_folder_id || "root",
+      data.target_folder_name || "My Drive",
+      data.account_email || ""
+    );
+  }
+}
 
 function openUploadConflictModal(data) {
   if (!data || !Array.isArray(data.paths) || !data.paths.length) return;
@@ -4732,6 +4888,9 @@ async function loadDualPane(side) {
     }
     st.loaded = true;
     renderDualPane(side);
+    if (expLayoutMode === "dual" && activeDualPane === side) {
+      updateOsDropTarget(side, true);
+    }
   } else if (listEl) {
     const err = listRes?.error || "Không thể tải danh sách Drive.";
     listEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">${escapeHtml(err)}</div>`;
@@ -4876,15 +5035,29 @@ async function dualUploadFilesToPane(side, isFolder = false) {
   if (res && !res.ok && res.error) alert(res.error);
 }
 
-async function dualShareItem(side, item) {
+async function dualShareItem(side, item, role = "reader") {
   const st = dualState[side];
   if (!item || !st.email) return;
-  const res = await window.pywebview.api.explorer_share(item.id, st.email);
+  const roleLabel = role === "writer" ? "Chỉnh sửa" : "Chỉ xem";
+  const res = await window.pywebview.api.explorer_share(item.id, st.email, role);
   if (res && res.ok) {
-    markItemSharedInUi(item.id, st.email);
-    alert(`Đã tạo & copy link share:\n${res.link}`);
+    markItemSharedInUi(item.id, st.email, true);
+    alert(`Đã tạo & copy link share (${roleLabel}):\n${res.link}`);
   } else {
     alert(res?.error || "Không thể lấy link share.");
+  }
+}
+
+async function dualUnshareItem(side, item) {
+  const st = dualState[side];
+  if (!item || !st.email) return;
+  if (!confirm(`Thu hồi link chia sẻ công khai của "${item.name}"?`)) return;
+  const res = await window.pywebview.api.explorer_unshare(item.id, st.email);
+  if (res && res.ok) {
+    markItemSharedInUi(item.id, st.email, false);
+    alert(res.removed > 0 ? `Đã tắt chia sẻ công khai cho "${item.name}".` : `"${item.name}" hiện không bật chia sẻ công khai.`);
+  } else {
+    alert(res?.error || "Không thể thu hồi chia sẻ.");
   }
 }
 
@@ -4966,7 +5139,9 @@ function showDualItemContextMenu(side, x, y, item) {
     <button class="ctx-item" id="ctxDualCopyOther"><span>${transferDirCopy}</span></button>
     <button class="ctx-item" id="ctxDualMoveOther"><span>${transferDirMove}</span></button>
     <div class="exp-menu-sep"></div>
-    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualShare"><span>🔗 Lấy link share</span></button>` : ""}
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualShareView"><span>🔗 Chia sẻ (Chỉ xem)</span></button>` : ""}
+    ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualShareEdit"><span>✏️ Chia sẻ (Chỉnh sửa)</span></button>` : ""}
+    ${selectedCount === 1 && item.shared ? `<button class="ctx-item danger" id="ctxDualUnshare"><span>🔒 Thu hồi chia sẻ</span></button>` : ""}
     <button class="ctx-item" id="ctxDualDownload"><span>↓ Tải về máy${suffix}</span></button>
     ${selectedCount === 1 ? `<button class="ctx-item" id="ctxDualRename"><span>✎ Đổi tên</span><span class="ctx-shortcut">F2</span></button>` : ""}
     <button class="ctx-item danger" id="ctxDualTrash"><span>🗑 Xoá vào thùng rác${suffix}</span><span class="ctx-shortcut">Del</span></button>
@@ -4976,7 +5151,9 @@ function showDualItemContextMenu(side, x, y, item) {
   if ($("ctxDualOpen")) $("ctxDualOpen").onclick = () => { hideContextMenu(); dualOpenItem(side, item); };
   $("ctxDualCopyOther").onclick = () => { hideContextMenu(); startDualTransfer(side, otherSide, "copy"); };
   $("ctxDualMoveOther").onclick = () => { hideContextMenu(); startDualTransfer(side, otherSide, "move"); };
-  if ($("ctxDualShare")) $("ctxDualShare").onclick = () => { hideContextMenu(); dualShareItem(side, item); };
+  if ($("ctxDualShareView")) $("ctxDualShareView").onclick = () => { hideContextMenu(); dualShareItem(side, item, "reader"); };
+  if ($("ctxDualShareEdit")) $("ctxDualShareEdit").onclick = () => { hideContextMenu(); dualShareItem(side, item, "writer"); };
+  if ($("ctxDualUnshare")) $("ctxDualUnshare").onclick = () => { hideContextMenu(); dualUnshareItem(side, item); };
   $("ctxDualDownload").onclick = () => { hideContextMenu(); dualDownloadSelected(side, item); };
   if ($("ctxDualRename")) $("ctxDualRename").onclick = () => { hideContextMenu(); dualRenameItem(side, item); };
   $("ctxDualTrash").onclick = () => { hideContextMenu(); dualTrashSelected(side, item); };
@@ -4992,7 +5169,9 @@ function showDualBlankContextMenu(side, x, y) {
     <button class="ctx-item" id="ctxDualUpFiles"><span>↑ Tải file lên khung này</span></button>
     <button class="ctx-item" id="ctxDualUpFolder"><span>📁 Tải thư mục lên khung này</span></button>
     <div class="exp-menu-sep"></div>
-    <button class="ctx-item" id="ctxDualShareCur"><span>🔗 Lấy link share thư mục này</span></button>
+    <button class="ctx-item" id="ctxDualShareCur"><span>🔗 Chia sẻ thư mục này (Chỉ xem)</span></button>
+    <button class="ctx-item" id="ctxDualShareCurEdit"><span>✏️ Chia sẻ thư mục này (Chỉnh sửa)</span></button>
+    ${cur.id && cur.id !== "root" && !cur.id.startsWith("__") ? `<button class="ctx-item danger" id="ctxDualUnshareCur"><span>🔒 Thu hồi chia sẻ thư mục này</span></button>` : ""}
     <button class="ctx-item" id="ctxDualRefresh"><span>↻ Làm mới</span><span class="ctx-shortcut">F5</span></button>
   `;
   positionContextMenu(menu, x, y);
@@ -5000,7 +5179,9 @@ function showDualBlankContextMenu(side, x, y) {
   $("ctxDualMkdir").onclick = () => { hideContextMenu(); dualMkdirInPane(side); };
   $("ctxDualUpFiles").onclick = () => { hideContextMenu(); dualUploadFilesToPane(side, false); };
   $("ctxDualUpFolder").onclick = () => { hideContextMenu(); dualUploadFilesToPane(side, true); };
-  $("ctxDualShareCur").onclick = () => { hideContextMenu(); dualShareItem(side, { id: cur.id, name: cur.name }); };
+  $("ctxDualShareCur").onclick = () => { hideContextMenu(); dualShareItem(side, { id: cur.id, name: cur.name }, "reader"); };
+  $("ctxDualShareCurEdit").onclick = () => { hideContextMenu(); dualShareItem(side, { id: cur.id, name: cur.name }, "writer"); };
+  if ($("ctxDualUnshareCur")) $("ctxDualUnshareCur").onclick = () => { hideContextMenu(); dualUnshareItem(side, { id: cur.id, name: cur.name }); };
   $("ctxDualRefresh").onclick = () => { hideContextMenu(); loadDualPane(side); };
 }
 
@@ -5433,11 +5614,30 @@ let dualJustDragged = false;
   });
 
   const paneEl = $(dom.pane);
+  let dualOsDropFolderEl = null;
+  const clearDualOsDropFolder = () => {
+    if (dualOsDropFolderEl) {
+      dualOsDropFolderEl.classList.remove("drop-target");
+      dualOsDropFolderEl = null;
+    }
+  };
+  const dualSyncOsDropFolder = (x, y) => {
+    const hit = document.elementFromPoint(x, y);
+    const tile = hit && hit.closest ? hit.closest(`#${dom.list} .exp-item[data-folder='1']`) : null;
+    const item = tile ? (dualState[side]?.items || []).find((it) => it.id === tile.dataset.id) : null;
+    const folder = item && item.is_folder ? { id: item.id, name: item.name } : null;
+    if (tile !== dualOsDropFolderEl) {
+      clearDualOsDropFolder();
+      dualOsDropFolderEl = tile;
+      if (tile) tile.classList.add("drop-target");
+    }
+    updateOsDropTarget(side, false, folder);
+  };
   paneEl?.addEventListener("dragenter", (e) => {
     const types = Array.from(e.dataTransfer?.types || []);
     if (types.includes("Files")) {
       paneEl.classList.add("drag-over");
-      updateOsDropTarget(side);
+      dualSyncOsDropFolder(e.clientX, e.clientY);
     }
   });
   paneEl?.addEventListener("dragover", (e) => {
@@ -5445,16 +5645,20 @@ let dualJustDragged = false;
     if (types.includes("Files")) {
       e.preventDefault();
       paneEl.classList.add("drag-over");
-      updateOsDropTarget(side);
+      dualSyncOsDropFolder(e.clientX, e.clientY);
     }
   });
   paneEl?.addEventListener("dragleave", (e) => {
     if (!paneEl.contains(e.relatedTarget)) {
       paneEl.classList.remove("drag-over");
+      clearDualOsDropFolder();
+      updateOsDropTarget(side, false, null);
     }
   });
-  paneEl?.addEventListener("drop", () => {
+  paneEl?.addEventListener("drop", (e) => {
+    dualSyncOsDropFolder(e.clientX, e.clientY);
     paneEl.classList.remove("drag-over");
+    clearDualOsDropFolder();
   });
 });
 

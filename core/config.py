@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "DriveFlow"
-APP_VERSION = "2.7.20"
+APP_VERSION = "2.7.21"
 
 SPEED_WORKERS = {
     "auto": 6,
@@ -128,6 +128,34 @@ def load_settings() -> dict[str, Any]:
         "prevent_sleep_while_active": True,
         "telemetry_enabled": True,
         "auto_shutdown_mode": "off",  # "off" | "sleep" | "shutdown"
+        "auto_open_on_card_insert": True,
+        "ingest_primary_dir": str(Path.home() / "Pictures" / "DriveFlowIngest"),
+        "ingest_backup_dir": str(Path.home() / "Pictures" / "DriveFlowBackup"),
+        "ingest_enable_backup": False,
+        "ingest_enable_job_type": False,
+        "ingest_job_type": "Phóng sự cưới",
+        "ingest_custom_job_types": [
+            "Phóng sự cưới",
+            "Cưới truyền thống",
+            "Pre-Wedding",
+            "Lễ ăn hỏi",
+            "Sự kiện",
+            "Hội khóa - Kỷ yếu",
+            "Chân dung - Nàng thơ",
+            "Gia đình - Sinh nhật",
+            "Sản phẩm - Thương mại",
+            "Quay phim - TVC",
+        ],
+        "ingest_photographer": "",
+        "ingest_camera_model": "",
+        "ingest_multi_cam": False,
+        "ingest_split_by_type": True,
+        "ingest_skip_existing": True,
+        "ingest_auto_eject": True,
+        "ingest_auto_upload_drive": False,
+        "ingest_drive_folder_id": "root",
+        "ingest_drive_folder_name": "My Drive",
+        "ingest_camera_profiles": {},
         "window_width": 1160,
         "window_height": 800,
         "window_x": None,

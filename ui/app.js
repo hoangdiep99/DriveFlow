@@ -207,6 +207,7 @@ window.onBackendEvent = function (type, payload) {
       if (!$("tabCleaner").classList.contains("hidden") && typeof loadCleanerCachedIfAny === "function") {
         loadCleanerCachedIfAny();
       }
+      refreshIngestDriveFolders();
     } else if (expLayoutMode === "dual" && !$("tabExplorer").classList.contains("hidden")) {
       syncDualAccountSelects();
     }
@@ -254,6 +255,10 @@ window.onBackendEvent = function (type, payload) {
     handleUpdateProgress(payload);
   } else if (type === "cleaner_state") {
     handleCleanerEvent(payload);
+  } else if (type === "ingest_state") {
+    handleIngestStateEvent(payload);
+  } else if (type === "card_inserted") {
+    handleCardInsertedEvent(payload);
   } else if (type === "upload_conflict_prompt") {
     openUploadConflictModal(payload);
   } else if (type === "upload_quota_warning") {
@@ -1239,13 +1244,17 @@ function persistExplorerLocation() {
 }
 
 function switchTab(target, save = true, isInitialRestore = false) {
-  const activeTab = target === "explorer" || target === "cleaner" ? target : "download";
+  const activeTab =
+    target === "explorer" || target === "cleaner" || target === "ingest"
+      ? target
+      : "download";
   document.querySelectorAll(".mode-tab").forEach((t) => {
     t.classList.toggle("active", t.dataset.tab === activeTab);
   });
   $("tabDownload").classList.toggle("hidden", activeTab !== "download");
   $("tabExplorer").classList.toggle("hidden", activeTab !== "explorer");
   $("tabCleaner").classList.toggle("hidden", activeTab !== "cleaner");
+  $("tabIngest")?.classList.toggle("hidden", activeTab !== "ingest");
   if (save) {
     persistUiState({ active_tab: activeTab });
   }
@@ -1253,6 +1262,11 @@ function switchTab(target, save = true, isInitialRestore = false) {
     applyExplorerLayout(expLayoutMode, false);
   } else if (activeTab === "cleaner") {
     loadCleanerCachedIfAny();
+  } else if (activeTab === "ingest") {
+    refreshIngestDestPreview();
+    if ($("ingestAutoUploadCheck")?.checked) {
+      refreshIngestDriveFolders();
+    }
   }
 }
 
@@ -1290,6 +1304,7 @@ async function init() {
   $("reservePctInput").value =
     currentSettings.reserve_bandwidth_pct !== undefined ? currentSettings.reserve_bandwidth_pct : 20;
   $("autostartCheck").checked = currentSettings.auto_start_minimized !== false;
+  if ($("autoOpenCardCheck")) $("autoOpenCardCheck").checked = currentSettings.auto_open_on_card_insert !== false;
   $("autoResumeCheck").checked = currentSettings.auto_resume_on_startup !== false;
   if ($("preventSleepCheck")) $("preventSleepCheck").checked = currentSettings.prevent_sleep_while_active !== false;
   $("minimizeTrayCheck").checked = currentSettings.minimize_to_tray !== false;
@@ -1348,6 +1363,7 @@ async function init() {
     });
   }
   setLogsExpanded(Boolean(currentSettings.logs_expanded), false);
+  initIngestTab(state);
   switchTab(currentSettings.active_tab || "download", false, true);
   if (lastAuthEmail && window.pywebview?.api?.cleaner_ensure_initial_scan) {
     window.pywebview.api.cleaner_ensure_initial_scan().catch(() => {});
@@ -1558,6 +1574,10 @@ $("saveSettingsBtn").addEventListener("click", async () => {
   currentSettings.max_speed_mbps = Number($("maxSpeedInput").value || 0);
   currentSettings.reserve_bandwidth_pct = Number($("reservePctInput").value || 20);
   currentSettings.auto_start_minimized = $("autostartCheck").checked;
+  if ($("autoOpenCardCheck")) {
+    currentSettings.auto_open_on_card_insert = $("autoOpenCardCheck").checked;
+    if ($("ingestAutoOpenCardCheck")) $("ingestAutoOpenCardCheck").checked = currentSettings.auto_open_on_card_insert;
+  }
   currentSettings.auto_resume_on_startup = $("autoResumeCheck").checked;
   if ($("preventSleepCheck")) currentSettings.prevent_sleep_while_active = $("preventSleepCheck").checked;
   currentSettings.minimize_to_tray = $("minimizeTrayCheck").checked;
@@ -5930,3 +5950,499 @@ if (window.pywebview && window.pywebview.api) {
 } else {
   window.addEventListener("pywebviewready", init);
 }
+
+// =========================================================================
+// TAB 4: MEMORY CARD INGEST (DO THE NHO & VERIFY XXHASH64)
+// =========================================================================
+let ingestCustomSources = [];
+let ingestLastExifSerial = "";
+let ingestLastExifModel = "";
+let ingestLastScan = null;
+let ingestNeededBytes = 0;
+let ingestLastDestDir = "";
+let ingestLastJobState = null;
+
+function renderIngestCardOptions(cards, preferPath = "") {
+  const sel = $("ingestCardSelect");
+  if (!sel) return;
+  const prev = preferPath || sel.value || "";
+  const opts = [];
+  const seen = new Set();
+  for (const c of cards || []) {
+    if (!c || !c.root || seen.has(c.root)) continue;
+    seen.add(c.root);
+    const spaceStr = c.total > 0 ? ` • ${formatBytes(c.used)}/${formatBytes(c.total)}` : "";
+    opts.push(`<option value="${escapeHtml(c.root)}">${escapeHtml(c.label || c.root)}${spaceStr}</option>`);
+  }
+  for (const p of ingestCustomSources) {
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    opts.push(`<option value="${escapeHtml(p)}">📁 ${escapeHtml(p)}</option>`);
+  }
+  if (!opts.length) {
+    opts.push('<option value="">(Chưa phát hiện thẻ nhớ — nhấn "Chọn..." hoặc cắm thẻ)</option>');
+  }
+  sel.innerHTML = opts.join("");
+  if (prev && seen.has(prev)) {
+    sel.value = prev;
+  } else if (cards && cards.length > 0) {
+    sel.value = cards[0].root;
+  }
+}
+
+function renderIngestJobTypeList(types) {
+  const dl = $("ingestJobTypeList");
+  if (!dl) return;
+  dl.innerHTML = (types || []).map((t) => `<option value="${escapeHtml(t)}"></option>`).join("");
+}
+
+function syncIngestControlsEnabled() {
+  const bkpOn = Boolean($("ingestBackupCheck")?.checked);
+  if ($("ingestBackupInput")) $("ingestBackupInput").disabled = !bkpOn;
+  if ($("ingestChooseBackupBtn")) $("ingestChooseBackupBtn").disabled = !bkpOn;
+
+  const jobOn = Boolean($("ingestJobTypeCheck")?.checked);
+  if ($("ingestJobTypeInput")) $("ingestJobTypeInput").disabled = !jobOn;
+  if ($("ingestDelJobTypeBtn")) $("ingestDelJobTypeBtn").disabled = !jobOn;
+
+  const drvOn = Boolean($("ingestAutoUploadCheck")?.checked);
+  if ($("ingestDriveTargetSelect")) $("ingestDriveTargetSelect").disabled = !drvOn;
+  if ($("ingestRefreshDriveBtn")) $("ingestRefreshDriveBtn").disabled = !drvOn;
+}
+
+function updateDiskHintBadge(el, diskInfo, neededBytes, active = true) {
+  if (!el) return;
+  el.classList.remove("is-ok", "is-warn");
+  if (!active || !diskInfo || !diskInfo.ok) {
+    el.textContent = "";
+    return;
+  }
+  const free = Number(diskInfo.free || 0);
+  if (neededBytes > 0 && neededBytes > free) {
+    el.classList.add("is-warn");
+    el.textContent = `(Trống ${formatBytes(free)} • ⚠ Thiếu ${formatBytes(neededBytes - free)}!)`;
+  } else if (neededBytes > 0) {
+    el.classList.add("is-ok");
+    el.textContent = `(Trống ${formatBytes(free)} • Đủ chỗ)`;
+  } else {
+    el.textContent = `(Trống ${formatBytes(free)})`;
+  }
+}
+
+async function refreshIngestDriveFolders() {
+  const sel = $("ingestDriveTargetSelect");
+  if (!sel || !window.pywebview?.api?.ingest_list_drive_folders) return;
+  const res = await window.pywebview.api.ingest_list_drive_folders();
+  const savedId = currentSettings.ingest_drive_folder_id || "root";
+  const savedName = currentSettings.ingest_drive_folder_name || "My Drive";
+  const folders = (res && Array.isArray(res.folders) && res.folders.length)
+    ? res.folders
+    : [{ id: "root", name: "My Drive (Thư mục gốc)" }];
+  const seen = new Set(folders.map((f) => f.id));
+  if (savedId && !seen.has(savedId)) {
+    folders.push({ id: savedId, name: savedName });
+  }
+  sel.innerHTML = folders.map((f) => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.name)}</option>`).join("");
+  if (Array.from(sel.options).some((o) => o.value === savedId)) {
+    sel.value = savedId;
+  }
+}
+
+async function refreshIngestDestPreview() {
+  if (!window.pywebview?.api?.ingest_preview_dest) return;
+  const clientRaw = ($("ingestClientInput")?.value || "").trim();
+  const clientForPreview = clientRaw || "[Chưa nhập tên khách]";
+  if (clientRaw) {
+    $("ingestClientInput")?.classList.remove("ingest-input-warn");
+  }
+  const bkpOn = Boolean($("ingestBackupCheck")?.checked);
+  const res = await window.pywebview.api.ingest_preview_dest({
+    primary_root: $("ingestPrimaryInput")?.value || "",
+    backup_root: $("ingestBackupInput")?.value || "",
+    enable_backup: bkpOn,
+    shoot_date: $("ingestShootDateInput")?.value || "",
+    client_name: clientForPreview,
+    enable_job_type: Boolean($("ingestJobTypeCheck")?.checked),
+    job_type: $("ingestJobTypeInput")?.value || "",
+    multi_cam: Boolean($("ingestMultiCamCheck")?.checked),
+    photographer: $("ingestPhotographerInput")?.value || "",
+    camera_model: ingestLastExifModel || "",
+  });
+  if (res && res.ok) {
+    ingestLastDestDir = res.primary_job_dir || "";
+    const prevEl = $("ingestDestPreview");
+    if (prevEl) {
+      prevEl.textContent = ingestLastDestDir || "—";
+      prevEl.classList.toggle("is-missing-client", !clientRaw);
+    }
+    updateDiskHintBadge($("ingestPrimaryDiskText"), res.primary_disk, ingestNeededBytes, true);
+    updateDiskHintBadge($("ingestBackupDiskText"), res.backup_disk, ingestNeededBytes, bkpOn);
+  }
+}
+
+function applyIngestScanResult(scan) {
+  ingestLastScan = scan && scan.ok ? scan : null;
+  if (!scan || !scan.ok) {
+    ingestNeededBytes = 0;
+    ingestLastExifSerial = "";
+    ingestLastExifModel = "";
+    if ($("ingestMediaBadge")) $("ingestMediaBadge").textContent = scan?.error || "Chưa có dữ liệu media";
+    $("ingestDateFilterRow")?.classList.add("hidden");
+    refreshIngestDestPreview();
+    return;
+  }
+  ingestNeededBytes = Number(scan.total_bytes || 0);
+  const badge = `RAW: ${scan.raw_count} · JPG: ${scan.jpg_count} · Video: ${scan.video_count} (${scan.total_bytes_text})`;
+  if ($("ingestMediaBadge")) $("ingestMediaBadge").textContent = badge;
+
+  const dates = scan.dates || [];
+  const dRow = $("ingestDateFilterRow");
+  const dSel = $("ingestFilterDateSelect");
+  if (dRow && dSel) {
+    if (dates.length > 1) {
+      dRow.classList.remove("hidden");
+      dSel.innerHTML =
+        `<option value="">Tất cả (${scan.total_files} file)</option>` +
+        dates.map((d) => `<option value="${escapeHtml(d.date)}">${escapeHtml(d.date)} (${d.count} file • ${formatBytes(d.bytes)})</option>`).join("");
+    } else {
+      dRow.classList.add("hidden");
+      dSel.innerHTML = "";
+    }
+  }
+
+  if (scan.default_shoot_date && $("ingestShootDateInput")) {
+    $("ingestShootDateInput").value = scan.default_shoot_date;
+  }
+
+  const exif = scan.exif || {};
+  ingestLastExifSerial = exif.serial || "";
+  ingestLastExifModel = exif.model || "";
+  const camBits = [exif.model || exif.make, exif.serial ? `SN:${exif.serial}` : ""].filter(Boolean);
+  if ($("ingestCameraInfo")) {
+    $("ingestCameraInfo").textContent = camBits.length ? `(${camBits.join(" · ")})` : "";
+  }
+  if ($("ingestSaveCamBtn")) {
+    $("ingestSaveCamBtn").classList.toggle("hidden", !ingestLastExifSerial);
+  }
+  if (scan.matched_photographer && $("ingestPhotographerInput")) {
+    $("ingestPhotographerInput").value = scan.matched_photographer;
+  }
+  refreshIngestDestPreview();
+}
+
+async function scanSelectedIngestSource() {
+  const src = $("ingestCardSelect")?.value || "";
+  if (!src) {
+    applyIngestScanResult(null);
+    return;
+  }
+  if ($("ingestMediaBadge")) $("ingestMediaBadge").textContent = "Đang quét thẻ nhớ...";
+  const res = await window.pywebview.api.ingest_scan_source(src);
+  applyIngestScanResult(res);
+}
+
+function handleIngestStateEvent(payload) {
+  if (!payload) return;
+  const job = payload.job || {};
+  const queueArr = Array.isArray(payload.queue) ? payload.queue : [];
+  ingestLastJobState = job;
+  const running = job.status === "running" || job.status === "paused";
+  if ($("ingestStartBtn")) {
+    $("ingestStartBtn").textContent = running ? "➕ Thêm vào hàng đợi" : "⚡ Bắt đầu đổ thẻ & Verify xxHash64";
+  }
+  $("ingestPauseBtn")?.classList.toggle("hidden", !running);
+  $("ingestCancelBtn")?.classList.toggle("hidden", !running);
+  if ($("ingestPauseBtn")) {
+    $("ingestPauseBtn").textContent = job.status === "paused" ? "▶ Tiếp tục" : "⏸ Tạm dừng";
+  }
+  if ($("ingestPhaseText")) $("ingestPhaseText").textContent = job.phase || "Sẵn sàng đổ thẻ";
+  if ($("ingestProgressFill")) $("ingestProgressFill").style.width = `${job.percent || 0}%`;
+  const spd = job.speed_bps > 0 ? ` · ${formatSpeed(job.speed_bps)}` : "";
+  const eta = job.eta_sec > 0 ? ` · ${formatEtaLabel(job.eta_sec, false)}` : "";
+  const cnt = job.total_files > 0 ? ` (${job.completed_files || 0}/${job.total_files})` : "";
+  const ren = job.renamed_files > 0 ? ` · ${job.renamed_files} đổi tên an toàn` : "";
+  if ($("ingestProgressMeta")) {
+    $("ingestProgressMeta").textContent = `${job.percent || 0}%${cnt}${spd}${eta}${ren}`;
+  }
+  if ($("ingestCurrentFile")) {
+    $("ingestCurrentFile").textContent = job.current_file ? `Đang xử lý: ${job.current_file}` : "";
+  }
+  const qStrip = $("ingestQueueStrip");
+  if (qStrip) {
+    qStrip.classList.toggle("hidden", queueArr.length === 0);
+    qStrip.innerHTML = queueArr
+      .map((q) => {
+        const jt = q.job_type ? ` (${escapeHtml(q.job_type)})` : "";
+        return `<span class="ingest-q-chip">⏳ Hàng đợi: <b>${escapeHtml(q.client_name)}</b>${jt} <button class="ingest-q-del" data-jid="${escapeHtml(q.job_id)}" title="Xoá khỏi hàng đợi">✕</button></span>`;
+      })
+      .join("");
+  }
+  if (job.primary_job_dir) {
+    ingestLastDestDir = job.primary_job_dir;
+  }
+  if (Array.isArray(payload.history)) {
+    renderIngestHistory(payload.history);
+  }
+}
+
+$("ingestQueueStrip")?.addEventListener("click", (e) => {
+  const btn = e.target.closest(".ingest-q-del");
+  if (btn?.dataset.jid) {
+    window.pywebview.api.ingest_cancel_queued(btn.dataset.jid);
+  }
+});
+
+function renderIngestHistory(items) {
+  const list = $("ingestHistoryList");
+  const countEl = $("ingestHistoryCount");
+  if (!list) return;
+  const arr = items || [];
+  if (countEl) countEl.textContent = `${arr.length} job`;
+  if (!arr.length) {
+    list.innerHTML = '<div class="empty-state">Chưa có lịch sử đổ thẻ nào.</div>';
+    return;
+  }
+  list.innerHTML = arr
+    .map((h) => {
+      const jt = h.job_type ? ` • ${escapeHtml(h.job_type)}` : "";
+      const err = h.failed_files > 0 ? ` • <span style="color:#fb7185">${h.failed_files} lỗi</span>` : "";
+      return `
+        <div class="ingest-hist-item">
+          <div style="min-width:0;flex:1;">
+            <div><b>${escapeHtml(h.client_name || "Khách")}</b>${jt} · <span style="color:#34d399">${h.verified_files}/${h.total_files} OK</span> (${escapeHtml(h.total_bytes_text || "")})${err}</div>
+            <div class="ingest-hist-meta">${escapeHtml(h.completed_at || "")} · 📁 ${escapeHtml(h.primary_dir || "")}</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button class="btn-mini ingest-hist-open" data-dir="${escapeHtml(h.primary_dir || "")}">Mở</button>
+            <button class="btn-mini ingest-hist-push" data-dir="${escapeHtml(h.primary_dir || "")}">↑ Drive</button>
+          </div>
+        </div>`;
+    })
+    .join("");
+}
+
+$("ingestHistoryList")?.addEventListener("click", (e) => {
+  const openBtn = e.target.closest(".ingest-hist-open");
+  if (openBtn?.dataset.dir) {
+    window.pywebview.api.open_folder(openBtn.dataset.dir);
+    return;
+  }
+  const pushBtn = e.target.closest(".ingest-hist-push");
+  if (pushBtn?.dataset.dir) {
+    pushIngestFolderToDrive(pushBtn.dataset.dir);
+  }
+});
+
+window.pushIngestFolderToDrive = (path) => {
+  if (!path) return;
+  switchTab("explorer", true);
+  window.pywebview.api.explorer_upload_paths([path]);
+};
+
+function handleCardInsertedEvent(payload) {
+  if (!payload || !payload.card) return;
+  renderIngestCardOptions(payload.cards || [payload.card], payload.card.root);
+  switchTab("ingest", true);
+  applyIngestScanResult(payload.scan);
+}
+
+function initIngestTab(state) {
+  if (!$("tabIngest")) return;
+  const s = state.settings || {};
+  $("ingestPrimaryInput").value = s.ingest_primary_dir || "";
+  $("ingestBackupInput").value = s.ingest_backup_dir || "";
+  $("ingestBackupCheck").checked = Boolean(s.ingest_enable_backup);
+  $("ingestJobTypeCheck").checked = Boolean(s.ingest_enable_job_type);
+  $("ingestJobTypeInput").value = s.ingest_job_type || "Phóng sự cưới";
+  $("ingestPhotographerInput").value = s.ingest_photographer || "";
+  if ($("ingestMultiCamCheck")) $("ingestMultiCamCheck").checked = Boolean(s.ingest_multi_cam);
+  $("ingestSplitCheck").checked = s.ingest_split_by_type !== false;
+  $("ingestSkipCheck").checked = s.ingest_skip_existing !== false;
+  $("ingestAutoEjectCheck").checked = s.ingest_auto_eject !== false;
+  if ($("ingestAutoUploadCheck")) $("ingestAutoUploadCheck").checked = Boolean(s.ingest_auto_upload_drive);
+  $("ingestAutoOpenCardCheck").checked = s.auto_open_on_card_insert !== false;
+  $("ingestShootDateInput").value = new Date().toISOString().slice(0, 10);
+
+  renderIngestJobTypeList(s.ingest_custom_job_types || []);
+  renderIngestCardOptions(state.ingest_cards || []);
+  refreshIngestDriveFolders();
+  syncIngestControlsEnabled();
+  handleIngestStateEvent(state.ingest || {});
+  if (state.ingest_cards && state.ingest_cards.length > 0) {
+    scanSelectedIngestSource();
+  } else {
+    refreshIngestDestPreview();
+  }
+}
+
+function saveIngestSetting(patch) {
+  Object.assign(currentSettings, patch);
+  window.pywebview?.api?.ingest_save_settings_patch?.(patch);
+}
+
+$("ingestCardSelect")?.addEventListener("change", scanSelectedIngestSource);
+$("ingestRefreshCardsBtn")?.addEventListener("click", async () => {
+  const res = await window.pywebview.api.ingest_detect_cards();
+  if (res && res.ok) {
+    renderIngestCardOptions(res.cards || []);
+    scanSelectedIngestSource();
+  }
+});
+$("ingestBrowseSourceBtn")?.addEventListener("click", async () => {
+  const res = await window.pywebview.api.ingest_choose_dir("source");
+  if (res && res.ok && res.path) {
+    if (!ingestCustomSources.includes(res.path)) ingestCustomSources.unshift(res.path);
+    const cardsRes = await window.pywebview.api.ingest_detect_cards();
+    renderIngestCardOptions(cardsRes?.cards || [], res.path);
+    scanSelectedIngestSource();
+  }
+});
+$("ingestEjectBtn")?.addEventListener("click", async () => {
+  const src = $("ingestCardSelect")?.value || "";
+  if (!src) return;
+  const res = await window.pywebview.api.ingest_eject_card(src);
+  alert(res?.message || "Đã thực hiện.");
+  const cardsRes = await window.pywebview.api.ingest_detect_cards();
+  renderIngestCardOptions(cardsRes?.cards || []);
+});
+$("ingestChoosePrimaryBtn")?.addEventListener("click", async () => {
+  const res = await window.pywebview.api.ingest_choose_dir("primary");
+  if (res && res.ok && res.path) {
+    $("ingestPrimaryInput").value = res.path;
+    currentSettings.ingest_primary_dir = res.path;
+    refreshIngestDestPreview();
+  }
+});
+$("ingestChooseBackupBtn")?.addEventListener("click", async () => {
+  const res = await window.pywebview.api.ingest_choose_dir("backup");
+  if (res && res.ok && res.path) {
+    $("ingestBackupInput").value = res.path;
+    currentSettings.ingest_backup_dir = res.path;
+    refreshIngestDestPreview();
+  }
+});
+$("ingestBackupCheck")?.addEventListener("change", (e) => {
+  syncIngestControlsEnabled();
+  saveIngestSetting({ ingest_enable_backup: Boolean(e.target.checked) });
+  refreshIngestDestPreview();
+});
+$("ingestJobTypeCheck")?.addEventListener("change", (e) => {
+  syncIngestControlsEnabled();
+  saveIngestSetting({ ingest_enable_job_type: Boolean(e.target.checked) });
+  refreshIngestDestPreview();
+});
+$("ingestClientInput")?.addEventListener("input", refreshIngestDestPreview);
+$("ingestShootDateInput")?.addEventListener("change", refreshIngestDestPreview);
+$("ingestJobTypeInput")?.addEventListener("input", (e) => {
+  saveIngestSetting({ ingest_job_type: e.target.value });
+  refreshIngestDestPreview();
+});
+$("ingestDelJobTypeBtn")?.addEventListener("click", () => {
+  const cur = ($("ingestJobTypeInput")?.value || "").trim();
+  if (!cur) return;
+  const next = (currentSettings.ingest_custom_job_types || []).filter((x) => x.toLowerCase() !== cur.toLowerCase());
+  saveIngestSetting({ ingest_custom_job_types: next });
+  renderIngestJobTypeList(next);
+  $("ingestJobTypeInput").value = next[0] || "";
+  refreshIngestDestPreview();
+});
+$("ingestPhotographerInput")?.addEventListener("input", (e) => {
+  saveIngestSetting({ ingest_photographer: e.target.value });
+  refreshIngestDestPreview();
+});
+$("ingestFilterDateSelect")?.addEventListener("change", (e) => {
+  const val = e.target.value || "";
+  if (ingestLastScan) {
+    if (!val) {
+      ingestNeededBytes = Number(ingestLastScan.total_bytes || 0);
+    } else {
+      const m = (ingestLastScan.dates || []).find((d) => d.date === val);
+      ingestNeededBytes = m ? Number(m.bytes || 0) : Number(ingestLastScan.total_bytes || 0);
+    }
+    refreshIngestDestPreview();
+  }
+});
+$("ingestSaveCamBtn")?.addEventListener("click", async () => {
+  const photographer = ($("ingestPhotographerInput")?.value || "").trim();
+  const res = await window.pywebview.api.ingest_save_camera_profile(ingestLastExifSerial, photographer);
+  if (res && res.ok) {
+    const btn = $("ingestSaveCamBtn");
+    if (btn) {
+      btn.textContent = "✓ Đã lưu";
+      setTimeout(() => { btn.textContent = "Lưu thợ"; }, 1800);
+    }
+  } else {
+    alert(res?.error || "Cần có đủ Serial máy ảnh và Tên thợ.");
+  }
+});
+$("ingestMultiCamCheck")?.addEventListener("change", (e) => {
+  saveIngestSetting({ ingest_multi_cam: Boolean(e.target.checked) });
+  refreshIngestDestPreview();
+});
+$("ingestSplitCheck")?.addEventListener("change", (e) => saveIngestSetting({ ingest_split_by_type: Boolean(e.target.checked) }));
+$("ingestSkipCheck")?.addEventListener("change", (e) => saveIngestSetting({ ingest_skip_existing: Boolean(e.target.checked) }));
+$("ingestAutoEjectCheck")?.addEventListener("change", (e) => saveIngestSetting({ ingest_auto_eject: Boolean(e.target.checked) }));
+$("ingestAutoUploadCheck")?.addEventListener("change", (e) => {
+  syncIngestControlsEnabled();
+  saveIngestSetting({ ingest_auto_upload_drive: Boolean(e.target.checked) });
+  if (e.target.checked) refreshIngestDriveFolders();
+});
+$("ingestDriveTargetSelect")?.addEventListener("change", (e) => {
+  const opt = e.target.selectedOptions?.[0];
+  saveIngestSetting({
+    ingest_drive_folder_id: e.target.value || "root",
+    ingest_drive_folder_name: opt ? opt.textContent : "My Drive",
+  });
+});
+$("ingestRefreshDriveBtn")?.addEventListener("click", refreshIngestDriveFolders);
+$("ingestAutoOpenCardCheck")?.addEventListener("change", (e) => {
+  const val = Boolean(e.target.checked);
+  if ($("autoOpenCardCheck")) $("autoOpenCardCheck").checked = val;
+  saveIngestSetting({ auto_open_on_card_insert: val });
+});
+$("ingestStartBtn")?.addEventListener("click", async () => {
+  const clientEl = $("ingestClientInput");
+  const clientName = (clientEl?.value || "").trim();
+  if (!clientName) {
+    clientEl?.classList.add("ingest-input-warn");
+    clientEl?.focus();
+    return;
+  }
+  const drvSel = $("ingestDriveTargetSelect");
+  const drvName = drvSel?.selectedOptions?.[0]?.textContent || "My Drive";
+  const res = await window.pywebview.api.ingest_start_job({
+    source_path: $("ingestCardSelect")?.value || "",
+    primary_root: $("ingestPrimaryInput")?.value || "",
+    backup_root: $("ingestBackupInput")?.value || "",
+    enable_backup: Boolean($("ingestBackupCheck")?.checked),
+    client_name: clientName,
+    enable_job_type: Boolean($("ingestJobTypeCheck")?.checked),
+    job_type: $("ingestJobTypeInput")?.value || "",
+    shoot_date: $("ingestShootDateInput")?.value || "",
+    filter_date: $("ingestFilterDateSelect")?.value || "",
+    photographer: $("ingestPhotographerInput")?.value || "",
+    camera_model: ingestLastExifModel || "",
+    multi_cam: Boolean($("ingestMultiCamCheck")?.checked),
+    split_by_type: Boolean($("ingestSplitCheck")?.checked),
+    skip_existing: Boolean($("ingestSkipCheck")?.checked),
+    auto_eject: Boolean($("ingestAutoEjectCheck")?.checked),
+    auto_upload_drive: Boolean($("ingestAutoUploadCheck")?.checked),
+    drive_folder_id: drvSel?.value || "root",
+    drive_folder_name: drvName,
+  });
+  if (res && !res.ok && res.error) {
+    alert(res.error);
+  }
+});
+$("ingestPauseBtn")?.addEventListener("click", () => window.pywebview.api.ingest_pause_toggle());
+$("ingestCancelBtn")?.addEventListener("click", () => window.pywebview.api.ingest_cancel_job());
+$("ingestOpenDestBtn")?.addEventListener("click", () => {
+  const dir = ingestLastDestDir || $("ingestPrimaryInput")?.value || "";
+  if (dir) window.pywebview.api.open_folder(dir);
+});
+$("ingestPushDriveBtn")?.addEventListener("click", () => {
+  const dir = ingestLastDestDir || $("ingestPrimaryInput")?.value || "";
+  if (!dir) return;
+  pushIngestFolderToDrive(dir);
+});
+$("ingestClearHistBtn")?.addEventListener("click", () => window.pywebview.api.ingest_clear_history());

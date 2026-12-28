@@ -3436,6 +3436,240 @@ body {
   margin-bottom: 8px;
 }
 
+/* Memory Card Ingest Tab */
+#tabIngest {
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.ingest-top-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ingest-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ingest-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ingest-media-badge {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+}
+.ingest-auto-open-chk {
+  font-size: 12px;
+  color: #cbd5e1;
+}
+.ingest-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+@media (max-width: 960px) {
+  .ingest-form-grid { grid-template-columns: 1fr; }
+}
+.ingest-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ingest-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ingest-two-col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.ingest-input-group {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.ingest-input-group .text-input,
+.ingest-input-group select {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+}
+.ingest-row > .text-input {
+  height: 34px;
+  padding: 5px 10px;
+  font-size: 12.5px;
+}
+.ingest-inline-chk {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.ingest-checks-row {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+.ingest-disk-hint, .ingest-exif-tag {
+  font-weight: 600;
+  color: #38bdf8;
+  text-transform: none;
+  margin-left: 6px;
+  font-size: 11px;
+}
+.ingest-dest-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  background: var(--inner-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 9px;
+  font-size: 12px;
+  overflow: hidden;
+}
+.ingest-dest-label {
+  color: var(--text-muted);
+  font-weight: 700;
+  white-space: nowrap;
+}
+.ingest-dest-path {
+  color: #38bdf8;
+  font-family: Consolas, monospace;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ingest-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ingest-actions-left, .ingest-actions-right {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.ingest-progress-box {
+  background: var(--inner-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ingest-prog-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.ingest-cur-file {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  min-height: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ingest-history-card {
+  flex: 1;
+  min-height: 150px;
+  display: flex;
+  flex-direction: column;
+}
+.ingest-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  max-height: 220px;
+}
+.ingest-hist-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  background: var(--inner-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 9px;
+  font-size: 12px;
+}
+.ingest-hist-meta {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  margin-top: 2px;
+}
+.ingest-disk-hint.is-ok {
+  color: #34d399;
+}
+.ingest-disk-hint.is-warn {
+  color: #fb7185;
+  font-weight: 700;
+}
+.ingest-dest-path.is-missing-client {
+  color: #fbbf24;
+}
+.ingest-input-warn {
+  border-color: #fb7185 !important;
+  box-shadow: 0 0 0 2px rgba(251, 113, 133, 0.25);
+}
+.ingest-drive-auto-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+.ingest-queue-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.08);
+}
+.ingest-q-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.16);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  color: #c7d2fe;
+  font-size: 11.5px;
+}
+.ingest-q-del {
+  border: none;
+  background: transparent;
+  color: #fca5a5;
+  cursor: pointer;
+  font-weight: 700;
+  padding: 0 2px;
+}
+
 .hidden {
   display: none !important;
 }

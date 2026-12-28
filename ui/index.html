@@ -98,6 +98,7 @@
 
     <!-- Mode Tabs -->
     <nav class="mode-tabs">
+      <button class="mode-tab" data-tab="ingest">📷 Đổ thẻ nhớ</button>
       <button class="mode-tab active" data-tab="download">↓ Tải xuống từ Drive</button>
       <button class="mode-tab" data-tab="explorer">↑ Tải lên &amp; Quản lý Drive (Explorer)</button>
       <button class="mode-tab" data-tab="cleaner">🧹 Dọn dẹp &amp; Dung lượng</button>
@@ -401,6 +402,167 @@
       </section>
     </div>
 
+    <!-- Memory Card Ingest Tab -->
+    <div id="tabIngest" class="tab-panel hidden">
+      <section class="card ingest-top-card">
+        <div class="ingest-header">
+          <div class="ingest-title-wrap">
+            <div class="explorer-cloud-title">📷 ĐỔ THẺ NHỚ SIÊU TỐC &amp; VERIFY XXHASH64 100%</div>
+            <span class="ingest-media-badge" id="ingestMediaBadge">Chưa chọn thẻ nhớ / nguồn</span>
+          </div>
+          <label class="checkbox-label ingest-auto-open-chk" title="Khi đang chạy ngầm dưới System Tray, cắm thẻ nhớ máy ảnh sẽ tự bật cửa sổ và quét thẻ ngay">
+            <input type="checkbox" id="ingestAutoOpenCardCheck" checked />
+            <span>Cắm thẻ tự bật app</span>
+          </label>
+        </div>
+
+        <div class="ingest-form-grid">
+          <div class="ingest-col">
+            <div class="ingest-row">
+              <label class="field-label" for="ingestCardSelect">THẺ NHỚ / NGUỒN</label>
+              <div class="ingest-input-group">
+                <select id="ingestCardSelect" class="text-input"></select>
+                <button class="btn-secondary btn-sm" id="ingestRefreshCardsBtn" title="Quét lại các thẻ nhớ đang cắm">↻ Quét</button>
+                <button class="btn-secondary btn-sm" id="ingestBrowseSourceBtn" title="Chọn thư mục nguồn bất kỳ">Chọn...</button>
+                <button class="btn-secondary btn-sm" id="ingestEjectBtn" title="Ngắt thẻ nhớ an toàn">⏏ Ngắt thẻ</button>
+              </div>
+            </div>
+
+            <div class="ingest-row hidden" id="ingestDateFilterRow">
+              <label class="field-label" for="ingestFilterDateSelect">LỌC NGÀY TRÊN THẺ</label>
+              <select id="ingestFilterDateSelect" class="text-input"></select>
+            </div>
+
+            <div class="ingest-row">
+              <label class="field-label" for="ingestPrimaryInput">Ổ CỨNG ĐÍCH CHÍNH <span class="ingest-disk-hint" id="ingestPrimaryDiskText"></span></label>
+              <div class="ingest-input-group">
+                <input type="text" id="ingestPrimaryInput" class="text-input" readonly />
+                <button class="btn-secondary btn-sm" id="ingestChoosePrimaryBtn">Chọn...</button>
+              </div>
+            </div>
+
+            <div class="ingest-row">
+              <label class="checkbox-label ingest-inline-chk">
+                <input type="checkbox" id="ingestBackupCheck" />
+                <span>DUAL BACKUP (SONG SONG Ổ 2)</span>
+                <span class="ingest-disk-hint" id="ingestBackupDiskText"></span>
+              </label>
+              <div class="ingest-input-group">
+                <input type="text" id="ingestBackupInput" class="text-input" readonly disabled />
+                <button class="btn-secondary btn-sm" id="ingestChooseBackupBtn" disabled>Chọn...</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ingest-col">
+            <div class="ingest-two-col">
+              <div class="ingest-row">
+                <label class="field-label" for="ingestClientInput">TÊN KHÁCH</label>
+                <input type="text" id="ingestClientInput" class="text-input" placeholder="Nhập tên khách..." autocomplete="off" />
+              </div>
+              <div class="ingest-row">
+                <label class="checkbox-label ingest-inline-chk" title="Mặc định tắt. Tích chọn nếu muốn gắn thêm Loại Job vào tên thư mục đích">
+                  <input type="checkbox" id="ingestJobTypeCheck" />
+                  <span>LOẠI JOB (TUỲ CHỌN)</span>
+                </label>
+                <div class="ingest-input-group">
+                  <input type="text" id="ingestJobTypeInput" class="text-input" list="ingestJobTypeList" placeholder="Gõ hoặc chọn Loại Job..." disabled autocomplete="off" />
+                  <datalist id="ingestJobTypeList"></datalist>
+                  <button class="btn-secondary btn-sm" id="ingestDelJobTypeBtn" title="Xoá loại job đang nhập khỏi danh sách gợi ý" disabled>✕</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="ingest-two-col">
+              <div class="ingest-row">
+                <label class="field-label" for="ingestShootDateInput">NGÀY CHỤP</label>
+                <input type="date" id="ingestShootDateInput" class="text-input" />
+              </div>
+              <div class="ingest-row">
+                <label class="field-label" for="ingestPhotographerInput">THỢ CHỤP <span class="ingest-exif-tag" id="ingestCameraInfo"></span></label>
+                <div class="ingest-input-group">
+                  <input type="text" id="ingestPhotographerInput" class="text-input" placeholder="Tên thợ phụ trách..." autocomplete="off" />
+                  <button class="btn-secondary btn-sm hidden" id="ingestSaveCamBtn" title="Lưu Serial máy ảnh này gắn với tên thợ">Lưu thợ</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="ingest-checks-row">
+              <label class="checkbox-label">
+                <input type="checkbox" id="ingestSplitCheck" checked />
+                <span>Tách RAW / JPG / Video</span>
+              </label>
+              <label class="checkbox-label" title="Tạo thêm thư mục con Cam_Thợ_Máy để đổ chung nhiều máy vào 1 khách không bị trùng">
+                <input type="checkbox" id="ingestMultiCamCheck" />
+                <span>Nhiều máy (Cam_Thợ_Model)</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="ingestSkipCheck" checked />
+                <span>Bỏ qua file trùng</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="ingestAutoEjectCheck" checked />
+                <span>Auto-Eject sau Verify</span>
+              </label>
+            </div>
+
+            <div class="ingest-drive-auto-row">
+              <label class="checkbox-label ingest-inline-chk" title="Đổ thẻ &amp; kiểm tra xxHash64 xong sẽ tự đưa thư mục Job lên hàng đợi tải Google Drive">
+                <input type="checkbox" id="ingestAutoUploadCheck" />
+                <span>TỰ ĐẨY LÊN DRIVE KHI XONG:</span>
+              </label>
+              <div class="ingest-input-group" style="flex:1;min-width:180px;">
+                <select id="ingestDriveTargetSelect" class="text-input" disabled>
+                  <option value="root">My Drive (Thư mục gốc)</option>
+                </select>
+                <button class="btn-secondary btn-sm" id="ingestRefreshDriveBtn" title="Làm mới danh sách thư mục Drive" disabled>↻</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="ingest-dest-bar">
+          <span class="ingest-dest-label">Thư mục đích:</span>
+          <code class="ingest-dest-path" id="ingestDestPreview">—</code>
+        </div>
+
+        <div class="ingest-actions-row">
+          <div class="ingest-actions-left">
+            <button class="btn-primary" id="ingestStartBtn">⚡ Bắt đầu đổ thẻ &amp; Verify xxHash64</button>
+            <button class="btn-secondary hidden" id="ingestPauseBtn">⏸ Tạm dừng</button>
+            <button class="btn-danger hidden" id="ingestCancelBtn">✕ Huỷ</button>
+          </div>
+          <div class="ingest-actions-right">
+            <button class="btn-secondary btn-sm" id="ingestOpenDestBtn">📁 Mở thư mục</button>
+            <button class="btn-secondary btn-sm" id="ingestPushDriveBtn" title="Đẩy thư mục vừa đổ lên Google Drive qua tab Explorer">↑ Đẩy lên Drive</button>
+          </div>
+        </div>
+
+        <div class="ingest-progress-box">
+          <div class="ingest-prog-head">
+            <span id="ingestPhaseText">Sẵn sàng đổ thẻ</span>
+            <span id="ingestProgressMeta">0%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="ingestProgressFill" style="width:0%"></div></div>
+          <div class="ingest-cur-file" id="ingestCurrentFile"></div>
+          <div class="ingest-queue-strip hidden" id="ingestQueueStrip"></div>
+        </div>
+      </section>
+
+      <section class="card ingest-history-card">
+        <div class="card-header" style="margin-bottom:8px;">
+          <div class="card-title-group">
+            <h2>Lịch sử đổ thẻ</h2>
+            <span class="muted-count" id="ingestHistoryCount">0 job</span>
+          </div>
+          <button class="btn-mini" id="ingestClearHistBtn">Xoá lịch sử</button>
+        </div>
+        <div class="ingest-history-list" id="ingestHistoryList">
+          <div class="empty-state">Chưa có lịch sử đổ thẻ nào.</div>
+        </div>
+      </section>
+    </div>
+
     <!-- Logs Card -->
     <section class="card log-card">
       <div class="log-header-row">
@@ -421,7 +583,7 @@
 
     <!-- Footer -->
     <footer class="footer" id="footerText">
-      DriveFlow v2.7.20 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
+      DriveFlow v2.7.21 · chạy hoàn toàn trên máy của bạn · giữ nguyên cấu trúc thư mục Drive
     </footer>
   </div>
 
@@ -536,7 +698,11 @@
         <div class="modal-section checkbox-col">
           <label class="checkbox-label">
             <input type="checkbox" id="autostartCheck" checked />
-            <span>Khởi động ẩn cùng hệ thống (chạy ngầm dưới khay hệ thống)</span>
+            <span>Khởi động ẩn cùng hệ thống (chạy ngầm dưới khay hệ thống, cắm thẻ tự bật)</span>
+          </label>
+          <label class="checkbox-label" title="Khi DriveFlow đang mở hoặc chạy ngầm dưới System Tray, cắm thẻ nhớ sẽ tự bật cửa sổ và quét thẻ ngay">
+            <input type="checkbox" id="autoOpenCardCheck" checked />
+            <span>Tự bật DriveFlow &amp; mở tab Đổ thẻ khi phát hiện cắm thẻ nhớ</span>
           </label>
           <label class="checkbox-label">
             <input type="checkbox" id="autoResumeCheck" checked />

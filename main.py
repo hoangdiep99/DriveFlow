@@ -27,6 +27,15 @@ from core.config import APP_NAME, APP_VERSION, get_local_disk_space, load_settin
 from core.downloader import DownloadManager
 from core.drive_auth import DriveAuthManager
 from core.drive_parser import parse_links, parse_single_link
+from core.ingest import (
+    CardWatcher,
+    IngestManager,
+    build_job_dest_dir,
+    build_job_root_dir,
+    eject_drive,
+    list_candidate_cards,
+    scan_card_source,
+)
 from core.notifier import WAKE_LOCK, notify_desktop, trigger_power_action
 from core.telemetry import is_telemetry_enabled, set_telemetry_enabled, track_event
 from core.transfer import CrossAccountTransferManager
@@ -85,6 +94,12 @@ class AppBridge:
             auth=self._auth,
             on_event=self._emit_to_ui,
         )
+        self._ingest = IngestManager(
+            on_event=self._emit_to_ui,
+            get_settings=lambda: self._settings,
+            on_job_done=self._on_ingest_job_done,
+        )
+        self._card_watcher = CardWatcher(on_card_inserted=self._on_card_inserted)
         self._current_exp_folder_id = "root"
         self._current_exp_folder_name = "My Drive"
         self._os_drop_target: dict[str, str] = {}
@@ -95,7 +110,7 @@ class AppBridge:
         self._ui_cond = threading.Condition(self._ui_lock)
         self._ui_queue: list[tuple[str, Any]] = []
         self._ui_coalesced: dict[str, Any] = {}
-        self._ui_coalesce_types = frozenset({"upload_jobs", "download_jobs", "transfer_jobs", "cleaner_state"})
+        self._ui_coalesce_types = frozenset({"upload_jobs", "download_jobs", "transfer_jobs", "cleaner_state", "ingest_state"})
         self._ui_dispatcher = threading.Thread(target=self._ui_dispatch_loop, daemon=True)
         self._ui_dispatcher.start()
 
@@ -213,6 +228,8 @@ class AppBridge:
             "jobs": self._manager.get_all_jobs(),
             "upload_jobs": self._uploader.get_all_jobs(),
             "transfer_jobs": self._transfer.get_all_jobs(),
+            "ingest": self._ingest.get_state(),
+            "ingest_cards": list_candidate_cards(),
             "logs": self._manager.get_recent_logs(),
             "login_guide_url": guide_file.as_uri() if guide_file.exists() else "",
         }
@@ -1446,6 +1463,212 @@ class AppBridge:
     def cleaner_empty_trash(self) -> dict[str, Any]:
         return self._cleaner.empty_trash()
 
+    # --- Memory Card Ingest API ---
+    def _bring_window_to_front(self) -> None:
+        win = self._window
+        if not win:
+            return
+        try:
+            win.show()
+            win.restore()
+        except Exception:
+            pass
+
+    def _on_card_inserted(self, card: dict[str, Any]) -> None:
+        if self._force_quit or not card or not card.get("root"):
+            return
+        root = str(card["root"])
+        profiles = self._settings.get("ingest_camera_profiles") or {}
+        scan = scan_card_source(root, camera_profiles=profiles)
+        if not scan.get("ok") or int(scan.get("total_files") or 0) == 0:
+            return
+        self._emit_to_ui(
+            "log",
+            {
+                "ts": time.strftime("%H:%M:%S"),
+                "level": "info",
+                "message": f"[Thẻ nhớ] Phát hiện {card.get('label', root)}: {scan['total_files']} file ({scan['total_bytes_text']}).",
+            },
+        )
+        if self._settings.get("auto_open_on_card_insert", True):
+            self._bring_window_to_front()
+            self._emit_to_ui("card_inserted", {"card": card, "scan": scan, "cards": list_candidate_cards()})
+
+    def ingest_detect_cards(self) -> dict[str, Any]:
+        cards = list_candidate_cards()
+        return {"ok": True, "cards": cards}
+
+    def ingest_choose_dir(self, kind: str = "primary") -> dict[str, Any]:
+        if not self._window:
+            return {"ok": False}
+        key_map = {
+            "primary": "ingest_primary_dir",
+            "backup": "ingest_backup_dir",
+        }
+        initial = (
+            self._settings.get(key_map[kind], "")
+            if kind in key_map
+            else ""
+        ) or ""
+        result = self._window.create_file_dialog(webview.FOLDER_DIALOG, directory=initial)
+        if result and len(result) > 0:
+            chosen = result[0]
+            if kind in key_map:
+                self._settings[key_map[kind]] = chosen
+                save_settings(self._settings)
+            return {"ok": True, "path": chosen, "disk_space": get_local_disk_space(chosen)}
+        return {"ok": False}
+
+    def ingest_scan_source(self, source_path: str) -> dict[str, Any]:
+        profiles = self._settings.get("ingest_camera_profiles") or {}
+        return scan_card_source(source_path, camera_profiles=profiles)
+
+    def ingest_preview_dest(self, params: dict[str, Any]) -> dict[str, Any]:
+        p_root = str(params.get("primary_root") or self._settings.get("ingest_primary_dir") or "")
+        b_root = str(params.get("backup_root") or self._settings.get("ingest_backup_dir") or "")
+        en_bkp = bool(params.get("enable_backup", False)) and bool(b_root)
+        shoot_date = str(params.get("shoot_date") or "")
+        client_name = str(params.get("client_name") or "")
+        en_job = bool(params.get("enable_job_type", False))
+        job_type = str(params.get("job_type") or "")
+        multi_cam = bool(params.get("multi_cam", False))
+        photographer = str(params.get("photographer") or "")
+        camera_model = str(params.get("camera_model") or "")
+        primary_job = build_job_dest_dir(
+            p_root, shoot_date, client_name, en_job, job_type, multi_cam, photographer, camera_model
+        )
+        backup_job = (
+            build_job_dest_dir(
+                b_root, shoot_date, client_name, en_job, job_type, multi_cam, photographer, camera_model
+            )
+            if en_bkp
+            else ""
+        )
+        return {
+            "ok": True,
+            "primary_job_dir": primary_job,
+            "backup_job_dir": backup_job,
+            "primary_disk": get_local_disk_space(p_root),
+            "backup_disk": get_local_disk_space(b_root) if b_root else {"ok": False},
+        }
+
+    def ingest_save_settings_patch(self, patch: dict[str, Any]) -> dict[str, Any]:
+        allowed = {
+            "auto_open_on_card_insert",
+            "ingest_primary_dir",
+            "ingest_backup_dir",
+            "ingest_enable_backup",
+            "ingest_enable_job_type",
+            "ingest_job_type",
+            "ingest_custom_job_types",
+            "ingest_photographer",
+            "ingest_camera_model",
+            "ingest_multi_cam",
+            "ingest_split_by_type",
+            "ingest_skip_existing",
+            "ingest_auto_eject",
+            "ingest_auto_upload_drive",
+            "ingest_drive_folder_id",
+            "ingest_drive_folder_name",
+        }
+        changed = False
+        for k, v in (patch or {}).items():
+            if k in allowed:
+                self._settings[k] = v
+                changed = True
+        if changed:
+            save_settings(self._settings)
+        return {"ok": True}
+
+    def ingest_save_camera_profile(self, serial: str, photographer: str) -> dict[str, Any]:
+        s = (serial or "").strip()
+        p = (photographer or "").strip()
+        if not s or not p:
+            return {"ok": False, "error": "Cần có đủ Serial máy ảnh và Tên thợ chụp."}
+        profiles = dict(self._settings.get("ingest_camera_profiles") or {})
+        profiles[s] = p
+        self._settings["ingest_camera_profiles"] = profiles
+        self._settings["ingest_photographer"] = p
+        save_settings(self._settings)
+        return {"ok": True, "profiles": profiles}
+
+    def ingest_start_job(self, params: dict[str, Any]) -> dict[str, Any]:
+        if params.get("enable_job_type") and (params.get("job_type") or "").strip():
+            jname = str(params["job_type"]).strip()
+            custom_list = list(self._settings.get("ingest_custom_job_types") or [])
+            if not any(str(x).lower() == jname.lower() for x in custom_list):
+                custom_list.insert(0, jname)
+                self._settings["ingest_custom_job_types"] = custom_list
+                save_settings(self._settings)
+        return self._ingest.start_job(params)
+
+    def ingest_pause_toggle(self) -> dict[str, Any]:
+        return self._ingest.toggle_pause()
+
+    def ingest_cancel_job(self) -> dict[str, Any]:
+        return self._ingest.cancel_job()
+
+    def ingest_cancel_queued(self, job_id: str) -> dict[str, Any]:
+        return self._ingest.cancel_queued_job(job_id)
+
+    def ingest_list_drive_folders(self) -> dict[str, Any]:
+        if not self._auth.is_connected():
+            return {"ok": False, "connected": False, "folders": []}
+        folders: list[dict[str, str]] = [{"id": "root", "name": "My Drive (Thư mục gốc)"}]
+        seen = {"root"}
+        cur_id = self._current_exp_folder_id
+        cur_name = self._current_exp_folder_name
+        if cur_id and cur_id not in seen and cur_id not in VIRTUAL_ROOTS:
+            seen.add(cur_id)
+            folders.append({"id": cur_id, "name": f"📁 Đang mở ở Explorer: {cur_name}"})
+        try:
+            for item in self._explorer.list_subfolders("root"):
+                fid = str(item.get("id") or "")
+                fname = str(item.get("name") or "")
+                if fid and fid not in seen:
+                    seen.add(fid)
+                    folders.append({"id": fid, "name": fname})
+        except Exception as exc:
+            return {"ok": False, "connected": True, "folders": folders, "error": str(exc)}
+        return {"ok": True, "connected": True, "folders": folders}
+
+    def _on_ingest_job_done(self, summary: dict[str, Any]) -> None:
+        job_dir = str(summary.get("primary_job_dir") or "")
+        if not job_dir or not Path(job_dir).exists():
+            return
+        if not self._auth.is_connected():
+            self._emit_to_ui(
+                "log",
+                {
+                    "ts": time.strftime("%H:%M:%S"),
+                    "level": "warn",
+                    "message": "[Đổ thẻ -> Drive] Chưa đăng nhập Google Drive nên bỏ qua tự động tải lên.",
+                },
+            )
+            return
+        target_id = str(summary.get("drive_folder_id") or "root")
+        if target_id in VIRTUAL_ROOTS:
+            target_id = "root"
+        target_name = str(summary.get("drive_folder_name") or "My Drive")
+        workers = int(self._settings.get("upload_workers", 4) or 4)
+        notify = bool(self._settings.get("notify_on_done", True))
+        self._uploader.enqueue(
+            local_paths=[job_dir],
+            target_folder_id=target_id,
+            target_folder_name=target_name,
+            upload_workers=workers,
+            conflict_mode="skip_same",
+            notify_on_done=notify,
+        )
+
+    def ingest_eject_card(self, drive_root: str) -> dict[str, Any]:
+        ok, msg = eject_drive(drive_root)
+        return {"ok": ok, "message": msg}
+
+    def ingest_clear_history(self) -> dict[str, Any]:
+        self._ingest.clear_history()
+        return {"ok": True}
+
 
 def _setup_tray(bridge: AppBridge, window: webview.Window) -> pystray.Icon | None:
     # On macOS, AppKit forbids running pystray on a background thread alongside Cocoa WKWebView.
@@ -1579,6 +1802,8 @@ def main() -> None:
                 bridge._tray.stop()
             except Exception:
                 pass
+        bridge._card_watcher.stop()
+        bridge._ingest.shutdown()
         WAKE_LOCK.shutdown()
         bridge._close_instance_socket()
         return True
@@ -1674,6 +1899,7 @@ def main() -> None:
                     pass
 
         threading.Thread(target=_bg_telemetry_once, daemon=True).start()
+        bridge._card_watcher.start()
 
     def on_shown() -> None:
         bridge.check_updates_quiet()

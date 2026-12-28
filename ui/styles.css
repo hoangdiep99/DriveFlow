@@ -511,12 +511,34 @@ body {
 
 .job-file-row {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 3px;
   padding: 5px 8px;
   border-radius: 7px;
   background: rgba(255, 255, 255, 0.02);
   font-size: 12px;
+}
+
+.job-file-row.has-error {
+  background: rgba(244, 63, 94, 0.08);
+  border: 1px solid rgba(244, 63, 94, 0.2);
+}
+
+.job-file-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.job-file-err {
+  font-size: 11.5px;
+  color: #fda4af;
+  line-height: 1.4;
+  padding-left: 82px;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .job-file-badge {
@@ -664,6 +686,10 @@ body {
 
 .job-meta.error-text {
   color: #ff8ea1;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.4;
 }
 
 .progress-track {

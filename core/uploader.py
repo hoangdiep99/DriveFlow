@@ -1651,11 +1651,20 @@ class UploadManager:
             self._emit_jobs()
             return
 
+        first_err = next((t.error_message for t in job.tasks if t.status == "error" and t.error_message), "")
         if job.failed_files > 0 and job.completed_files == 0:
             job.status = "error"
-            job.error_message = f"Thất bại {job.failed_files}/{job.total_files} file"
+            job.error_message = (
+                f"Thất bại {job.failed_files}/{job.total_files} file — {first_err}"
+                if first_err
+                else f"Thất bại {job.failed_files}/{job.total_files} file"
+            )
+            self._log("error", f"Tải lên thất bại '{job.title}': {job.error_message}")
+            if job.notify_on_done:
+                notify_desktop("DriveFlow — Tải lên thất bại", f"'{job.title}': {job.error_message}")
         else:
             job.status = "done"
+            job.error_message = first_err if job.failed_files > 0 else ""
             done_total = job.completed_files + job.skipped_files
             share_suffix = ""
             if job.auto_share_on_done:

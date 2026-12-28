@@ -35,6 +35,7 @@ from core.drive_auth import DriveAuthManager
 from core.drive_parser import DriveTarget, parse_single_link
 from core.notifier import WAKE_LOCK, notify_desktop, trigger_power_action
 from core.public_scraper import (
+    PublicDownloadBlockedError,
     extract_filename_from_headers,
     list_public_folder,
     probe_public_item,
@@ -1317,14 +1318,24 @@ class DownloadManager:
             self._emit_jobs()
             return
 
+        first_err = next((t.error_message for t in job.failed_tasks if t.error_message), "")
         if job.failed_files > 0 and job.completed_files == 0:
             job.status = "error"
-            job.error_message = f"Thất bại {job.failed_files}/{job.total_files} file"
+            job.error_message = (
+                f"Thất bại {job.failed_files}/{job.total_files} file — {first_err}"
+                if first_err
+                else f"Thất bại {job.failed_files}/{job.total_files} file"
+            )
+            self._log("error", f"Tải thất bại '{job.title}': {job.error_message}")
+            if job.notify_on_done:
+                notify_desktop("DriveFlow — Tải thất bại", f"'{job.title}': {job.error_message}")
         else:
             job.status = "done"
+            job.error_message = first_err if job.failed_files > 0 else ""
             done_total = job.completed_files + job.skipped_files
-            msg = f"Hoàn tất '{job.title}': {done_total}/{job.total_files} file trong {format_duration_vi(job.elapsed_sec)}"
-            self._log("success", msg)
+            fail_note = f" ({job.failed_files} lỗi)" if job.failed_files > 0 else ""
+            msg = f"Hoàn tất '{job.title}': {done_total}/{job.total_files} file{fail_note} trong {format_duration_vi(job.elapsed_sec)}"
+            self._log("warn" if job.failed_files > 0 else "success", msg)
             if job.notify_on_done:
                 notify_desktop("DriveFlow — Tải xong", msg)
         self._emit_jobs()
@@ -1751,6 +1762,11 @@ class DownloadManager:
                         if "cannotDownloadAbusiveFile" in body_preview:
                             ack_abuse = True
                             continue
+                        if "downloadQuotaExceeded" in body_preview or "quotaExceeded" in body_preview:
+                            return False, (
+                                "Google Drive tạm khoá tải file này do quá giới hạn lượt tải 24h (downloadQuotaExceeded). "
+                                "Hãy thử lại sau hoặc tạo bản sao vào Drive của bạn rồi tải."
+                            )
                         raise RuntimeError("HTTP 403 (không có quyền tải file)")
 
                     if resp.status_code in (429, 500, 502, 503, 504):
@@ -1972,6 +1988,11 @@ class DownloadManager:
                     if "cannotDownloadAbusiveFile" in body_preview:
                         ack_abuse = True
                         continue
+                    if "downloadQuotaExceeded" in body_preview or "quotaExceeded" in body_preview:
+                        return False, (
+                            f"Lỗi tải '{task.name}': Google Drive tạm khoá tải file này do quá giới hạn lượt tải 24h "
+                            "(downloadQuotaExceeded). Hãy thử lại sau hoặc tạo bản sao vào Drive của bạn rồi tải."
+                        )
                     raise RuntimeError("HTTP 403 (không có quyền tải file)")
 
                 if resp.status_code in (429, 500, 502, 503, 504):
@@ -1979,6 +2000,25 @@ class DownloadManager:
                     raise RuntimeError(f"HTTP {resp.status_code}")
 
                 resp.raise_for_status()
+
+                # Defense-in-depth: never save a Google Drive HTML warning/error page as a downloaded file
+                resp_ct = (resp.headers.get("Content-Type") or "").lower()
+                has_cd = "content-disposition" in (k.lower() for k in resp.headers.keys())
+                if not (token or api_key) and "text/html" in resp_ct and not has_cd:
+                    resp.close()
+                    part_path.unlink(missing_ok=True)
+                    raise PublicDownloadBlockedError(
+                        "Google Drive trả về trang HTML cảnh báo/giới hạn tải thay vì file gốc. "
+                        "Hãy đăng nhập tài khoản Google trong app rồi thử lại."
+                    )
+
+                expected_size = task.size
+                if expected_size <= 0 and not task.export_mime:
+                    cl_raw = resp.headers.get("Content-Length")
+                    if cl_raw and cl_raw.isdigit():
+                        expected_size = int(cl_raw)
+                        if expected_size > 0:
+                            task.size = expected_size
 
                 is_resumed = resp.status_code == 206 and existing_bytes > 0
                 file_mode = "ab" if is_resumed else "wb"
@@ -2044,6 +2084,10 @@ class DownloadManager:
 
                 os.replace(part_path, task.local_path)
                 return True, ""
+
+            except PublicDownloadBlockedError as exc:
+                part_path.unlink(missing_ok=True)
+                return False, f"Lỗi tải '{task.name}': {exc}"
 
             except Exception as exc:
                 if job.cancel_event.is_set():

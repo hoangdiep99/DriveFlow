@@ -95,36 +95,102 @@ def list_public_folder(folder_id: str, session: Optional[requests.Session] = Non
     return entries
 
 
+class PublicDownloadBlockedError(RuntimeError):
+    """Raised when Google Drive returns an HTML error/quota/login page instead of the file."""
+
+
+def _is_html_without_attachment(resp: requests.Response) -> bool:
+    content_type = (resp.headers.get("Content-Type") or "").lower()
+    if "text/html" not in content_type:
+        return False
+    return "content-disposition" not in (k.lower() for k in resp.headers.keys())
+
+
+def _extract_html_error_message(html: str, final_url: str = "") -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    caption_el = soup.select_one(".uc-error-caption, .uc-warning-caption")
+    sub_el = soup.select_one(".uc-error-subcaption")
+    caption = caption_el.get_text(" ", strip=True) if caption_el else ""
+    sub = sub_el.get_text(" ", strip=True) if sub_el else ""
+    title = soup.title.string.strip() if soup.title and soup.title.string else ""
+    haystack = f"{caption} {sub} {title} {final_url}".lower()
+
+    if "too many users" in haystack or "quota" in haystack or "24 hours" in haystack:
+        return (
+            "Google Drive tạm khoá tải file này do quá nhiều lượt tải gần đây (giới hạn 24h). "
+            "Hãy đăng nhập tài khoản Google trong app hoặc thử lại sau."
+        )
+    if "accounts.google.com" in haystack or "sign in" in haystack or "request access" in haystack:
+        return (
+            "File yêu cầu đăng nhập tài khoản Google có quyền truy cập. "
+            "Hãy kết nối Google Drive trong app rồi tải lại."
+        )
+    detail = caption or title or "Trang cảnh báo HTML"
+    return (
+        f"Google Drive chặn tải công khai ({detail}). "
+        "Hãy đăng nhập tài khoản Google trong app để tải ổn định hơn."
+    )
+
+
+def _submit_confirm_form_if_present(
+    html: str, base_url: str, session: requests.Session, timeout: int
+) -> Optional[requests.Response]:
+    soup = BeautifulSoup(html, "html.parser")
+    form = soup.find("form", id="download-form")
+    if form and form.get("action"):
+        action = urljoin(base_url, form["action"])
+        params = {}
+        for inp in form.find_all("input"):
+            name = inp.get("name")
+            if name:
+                params[name] = inp.get("value", "")
+        return session.get(
+            action, params=params, headers=_HEADERS, stream=True, timeout=timeout, allow_redirects=True
+        )
+    link = soup.find("a", id="uc-download-link")
+    if link and link.get("href"):
+        next_url = urljoin(base_url, link["href"])
+        return session.get(
+            next_url, headers=_HEADERS, stream=True, timeout=timeout, allow_redirects=True
+        )
+    return None
+
+
 def resolve_public_download_response(
     file_id: str, session: requests.Session, timeout: int = 30
 ) -> requests.Response:
     """Open a streaming response for a public Drive file, bypassing large-file virus scan warning."""
-    url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
-    resp = session.get(url, headers=_HEADERS, stream=True, timeout=timeout, allow_redirects=True)
-    content_type = resp.headers.get("Content-Type", "").lower()
+    candidate_urls = [
+        f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t",
+        f"https://drive.google.com/uc?export=download&confirm=t&id={file_id}",
+    ]
+    last_html = ""
+    last_url = candidate_urls[0]
 
-    if "text/html" in content_type and "content-disposition" not in (
-        k.lower() for k in resp.headers.keys()
-    ):
+    for url in candidate_urls:
+        resp = session.get(url, headers=_HEADERS, stream=True, timeout=timeout, allow_redirects=True)
+        if not _is_html_without_attachment(resp):
+            return resp
+
         html = resp.text
+        final_url = resp.url
         resp.close()
-        soup = BeautifulSoup(html, "html.parser")
-        form = soup.find("form", id="download-form")
-        if form and form.get("action"):
-            action = urljoin(url, form["action"])
-            params = {}
-            for inp in form.find_all("input"):
-                name = inp.get("name")
-                if name:
-                    params[name] = inp.get("value", "")
-            return session.get(
-                action, params=params, headers=_HEADERS, stream=True, timeout=timeout, allow_redirects=True
-            )
-        # Fallback to uc?export=download
-        fallback_url = f"https://drive.google.com/uc?export=download&confirm=t&id={file_id}"
-        return session.get(fallback_url, headers=_HEADERS, stream=True, timeout=timeout, allow_redirects=True)
+        last_html, last_url = html, final_url
 
-    return resp
+        confirmed = _submit_confirm_form_if_present(html, final_url or url, session, timeout)
+        if confirmed is not None:
+            if not _is_html_without_attachment(confirmed):
+                return confirmed
+            last_html = confirmed.text
+            last_url = confirmed.url
+            confirmed.close()
+
+        # If Google explicitly returned a quota/access error page, stop immediately without redundant fallback
+        lower_html = last_html.lower()
+        if "too many users" in lower_html or "uc-error-caption" in lower_html or "accounts.google.com" in (last_url or "").lower():
+            break
+
+    raise PublicDownloadBlockedError(_extract_html_error_message(last_html, last_url))
 
 
 def extract_filename_from_headers(headers: dict[str, str], default_name: str) -> str:

@@ -3087,6 +3087,82 @@ def test_upload_set_auto_share_toggle(tmp_path):
     assert mgr.set_auto_share("missing", True) is False
 
 
+def test_public_scraper_rejects_quota_html_and_follows_confirm_form():
+    import pytest
+    from core.public_scraper import PublicDownloadBlockedError, resolve_public_download_response
+
+    class _FakeResp:
+        def __init__(self, status_code=200, headers=None, text="", url="https://drive.usercontent.google.com/download"):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.text = text
+            self.url = url
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    # 1. Quota-exceeded 2.5KB HTML page MUST raise PublicDownloadBlockedError (never return 200 HTML as .zip)
+    quota_html = (
+        '<!DOCTYPE html><html><head><title>Google Drive - Virus scan warning</title></head><body>'
+        '<p class="uc-error-caption">Sorry, you can&#39;t view or download this file at this time.</p>'
+        '<p class="uc-error-subcaption">Too many users have viewed or downloaded this file recently.</p>'
+        '</body></html>'
+    )
+
+    class _QuotaSession:
+        def get(self, url, **_kw):
+            return _FakeResp(
+                status_code=200,
+                headers={"Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(quota_html))},
+                text=quota_html,
+                url=url,
+            )
+
+    with pytest.raises(PublicDownloadBlockedError) as ei:
+        resolve_public_download_response("fake_file_id", _QuotaSession(), timeout=10)
+    assert "quá nhiều lượt tải" in str(ei.value).lower() or "24h" in str(ei.value).lower()
+
+    # 2. Valid virus-scan confirmation form followed by binary response MUST succeed
+    form_html = (
+        '<html><body><form id="download-form" action="https://drive.usercontent.google.com/download">'
+        '<input type="hidden" name="id" value="abc123">'
+        '<input type="hidden" name="confirm" value="t">'
+        '<input type="hidden" name="uuid" value="u-999">'
+        '</form></body></html>'
+    )
+
+    class _FormSession:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, url, params=None, **_kw):
+            self.calls.append((url, params))
+            if len(self.calls) == 1:
+                return _FakeResp(
+                    status_code=200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    text=form_html,
+                    url=url,
+                )
+            return _FakeResp(
+                status_code=200,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": 'attachment; filename="1.zip"',
+                    "Content-Length": "1048576",
+                },
+                url=url,
+            )
+
+    fs = _FormSession()
+    ok_resp = resolve_public_download_response("abc123", fs, timeout=10)
+    assert ok_resp.headers["Content-Type"] == "application/octet-stream"
+    assert len(fs.calls) == 2
+    assert fs.calls[1][1]["uuid"] == "u-999"
+
+
+
 
 
 

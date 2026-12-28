@@ -615,12 +615,13 @@ function formatDownloadJobMeta(job) {
         : "";
     const skipPart = job.skipped_files > 0 ? ` (${job.skipped_files} bỏ qua/đồng bộ)` : "";
     const failPart = job.failed_files > 0 ? ` · ${job.failed_files} lỗi` : "";
+    const errDetail = job.failed_files > 0 && job.error_message ? ` — ${job.error_message}` : "";
     const sizePart = formatBytes(job.downloaded_bytes || job.total_bytes);
     const outShort = shortenPath(job.output_path);
     const doneTotal = job.completed_files + (job.skipped_files || 0);
     return {
-      text: `Đủ ${doneTotal}/${job.total_files} file${skipPart}${dupPart}${failPart} · ${formatDuration(job.elapsed_sec)} · ${sizePart} · → ${outShort}`,
-      cls: "job-meta done-text",
+      text: `Đủ ${doneTotal}/${job.total_files} file${skipPart}${dupPart}${failPart} · ${formatDuration(job.elapsed_sec)} · ${sizePart} · → ${outShort}${errDetail}`,
+      cls: job.failed_files > 0 ? "job-meta error-text" : "job-meta done-text",
     };
   }
   if (job.status === "cancelled") {
@@ -893,12 +894,19 @@ function renderTransferDrawerContents(drawerId, stateMap, jobId, opts) {
         f.status === "done" && f.method
           ? `<span class="transfer-method-badge">${f.method === "server_copy" ? "⚡ Server" : "🌊 Luồng"}</span>`
           : "";
+      const errLine =
+        f.status === "error" && f.error
+          ? `<div class="job-file-err">${escapeHtml(f.error)}</div>`
+          : "";
       return `
-        <div class="job-file-row" title="${escapeHtml(f.error || f.rel || f.name)}">
-          <span class="job-file-badge ${badgeCls}">${badgeLabel}</span>
-          ${methodBadge}
-          <span class="job-file-rel">${escapeHtml(f.rel || f.name)}</span>
-          <span class="job-file-size">${sizeStr}</span>
+        <div class="job-file-row${errLine ? " has-error" : ""}" title="${escapeHtml(f.error || f.rel || f.name)}">
+          <div class="job-file-main">
+            <span class="job-file-badge ${badgeCls}">${badgeLabel}</span>
+            ${methodBadge}
+            <span class="job-file-rel">${escapeHtml(f.rel || f.name)}</span>
+            <span class="job-file-size">${sizeStr}</span>
+          </div>
+          ${errLine}
         </div>
       `;
     })
@@ -3872,9 +3880,11 @@ function formatUploadJobMeta(job, activeSpeedBps = 0) {
   }
   if (job.status === "done") {
     const sz = job.total_bytes ? ` · ${formatBytes(job.total_bytes)}` : "";
+    const failPart = job.failed_files > 0 ? ` · ${job.failed_files} lỗi` : "";
+    const errDetail = job.failed_files > 0 && job.error_message ? ` — ${job.error_message}` : "";
     return {
-      text: `Đã tải lên ${job.completed_files + job.skipped_files}/${job.total_files} file → ${job.target_folder_name}${sz} · ${formatDuration(job.elapsed_sec)}`,
-      cls: "job-meta done-text",
+      text: `Đã tải lên ${job.completed_files + job.skipped_files}/${job.total_files} file${failPart} → ${job.target_folder_name}${sz} · ${formatDuration(job.elapsed_sec)}${errDetail}`,
+      cls: job.failed_files > 0 ? "job-meta error-text" : "job-meta done-text",
     };
   }
   if (job.status === "cancelled") return { text: "Đã huỷ tức thì", cls: "job-meta" };

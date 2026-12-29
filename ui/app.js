@@ -3947,6 +3947,47 @@ window.openUploadSource = async (jobId) => {
   }
 };
 
+function navigateExplorerToFolder(targetId, targetName, accountEmail = "") {
+  const fid = targetId || "root";
+  const fname = targetName || treeRootName || "My Drive";
+  if (expLayoutMode === "dual") {
+    const pane =
+      accountEmail && dualState.right.email === accountEmail
+        ? "right"
+        : accountEmail && dualState.left.email === accountEmail
+        ? "left"
+        : activeDualPane || "left";
+    if (accountEmail && dualState[pane].email !== accountEmail) {
+      dualState[pane].email = accountEmail;
+      syncDualAccountSelects();
+    }
+    dualState[pane].stack =
+      fid === "root" ? [{ id: "root", name: "My Drive" }] : [{ id: "root", name: "My Drive" }, { id: fid, name: fname }];
+    dualState[pane].selectedIds.clear();
+    dualState[pane].query = "";
+    switchTab("explorer", true);
+    loadDualPane(pane);
+    return;
+  }
+  resetExplorerSearchState();
+  const rootLabel = treeRootName || "My Drive";
+  const treePath =
+    fid === "root"
+      ? [{ id: "root", name: rootLabel }]
+      : findTreePath("root", rootLabel, fid) ||
+        findTreePath("__shared__", "Được chia sẻ với tôi", fid) ||
+        findTreePath("__drives__", "Bộ nhớ dùng chung", fid) ||
+        [{ id: "root", name: rootLabel }, { id: fid, name: fname }];
+  expStack = treePath;
+  treePath.forEach((n) => {
+    if (n.id) treeExpanded.add(n.id);
+  });
+  persistExplorerLocation();
+  switchTab("explorer", true);
+  loadExplorer(fid, "");
+  renderTree();
+}
+
 window.openUploadDriveFolder = (jobId) => {
   const job = latestUploadJobsMap[jobId];
   if (!job) return;
@@ -3959,14 +4000,7 @@ window.openUploadDriveFolder = (jobId) => {
     $("uploadPanelResizer").classList.remove("hidden");
     $("toggleExpandUploadBtn").textContent = "⤢ Mở rộng";
   }
-  resetExplorerSearchState();
-  expStack =
-    targetId === "root"
-      ? [{ id: "root", name: treeRootName || "My Drive" }]
-      : [{ id: "root", name: treeRootName || "My Drive" }, { id: targetId, name: targetName }];
-  if (targetId !== "root") treeExpanded.add(targetId);
-  persistExplorerLocation();
-  switchTab("explorer", true);
+  navigateExplorerToFolder(targetId, targetName, job.account_email || "");
 };
 
 function renderUploadJobs(jobs) {
@@ -4529,8 +4563,7 @@ window.openCleanerLink = (url) => {
 };
 
 window.openCleanerFolderInExplorer = (id, name) => {
-  expStack = [{ id: "root", name: treeRootName || "My Drive" }, { id, name }];
-  switchTab("explorer", true);
+  navigateExplorerToFolder(id, name);
 };
 
 $("cleanerList").addEventListener("scroll", () => {
